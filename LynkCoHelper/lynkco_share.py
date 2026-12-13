@@ -9,6 +9,12 @@
 do_share() 已封装好"优先简化两步法，失败/无 content_id 时可选回退完整三步法"的
 逻辑。通过 lynkco_sign.py / lynkco_daily_tasks.py 运行时会自动执行一次分享；
 也可直接运行本文件单独触发一次分享。
+
+风控与极验：getShareCode 可能返回 `share.need.validate.check`（要求极验 V4 人机
+校验），此时 ensure_share_code() 会按 env.json/LYNKCO_CAPTCHA_* 配置调用
+2captcha / capsolver 自动打码并回填 /auth/v1/security/geeTestV4/validate，
+然后重新取码；未配置打码服务时按"需人工在 App 内验证"返回，不提交上报。
+链路细节见 docs/2026-12-12-geetest-v4-autosolve.md。
 """
 import json
 import sys
@@ -16,7 +22,6 @@ import time
 
 import requests
 
-import lynkco_common
 from lynkco_common import (
     APP_VERSION,
     BASE_URL,
@@ -26,6 +31,8 @@ from lynkco_common import (
     mask_sensitive,
     request_with_retry,
 )
+from lynkco_captcha import load_captcha_config
+from lynkco_geetest import GeetestValidationError, fetch_account_context, solve_share_validation
 from lynkco_login import load_token
 
 # ------------------------- 分享任务相关端点 -------------------------
@@ -50,6 +57,16 @@ H5_SHARE_ORIGIN = "https://h5.lynkco.com"
 
 # 典型文章 id（真实抓包样本），作为 get_latest_article() 获取失败时的兜底。
 DEFAULT_SHARE_ARTICLE_ID = "2075054309774663680"
+
+# getShareCode 的风控业务码：需要先完成极验 V4 人机校验（抓包流 266）。
+SHARE_VALIDATE_CHECK_CODE = "share.need.validate.check"
+
+# "取码 -> 自动打码/校验 -> 再取码"，最多取几次码（第 2 次仍要求校验即判失败）。
+GET_SHARE_CODE_MAX_ROUNDS = 2
+
+# 上报接口判定为成功的业务码 / 幂等提示（已分享过视为成功）。
+_OK_CODES = ("200", "success")
+_IDEMPOTENT_HINTS = ("已分享", "已领取", "今日已", "已结束")
 
 
 def article_share_url(article_id: str) -> str:
@@ -79,12 +96,53 @@ def _find_article(value) -> dict:
     return {}
 
 
+def _business_ok(code) -> bool:
+    return str(code) in _OK_CODES
+
+
+def _short(text, limit: int = 160) -> str:
+    """把任意响应文本压成一行短摘要，避免日志/通知里出现整坨响应或换行。"""
+    value = str(text if text is not None else "").replace("\r", " ").replace("\n", " ").strip()
+    return value[:limit]
+
+
+def _describe(value) -> dict:
+    """记录响应 data 的类型与规模，不记录内容（分享码/对象里的敏感信息不外泄）。"""
+    if isinstance(value, str):
+        return {"type": "str", "length": len(value)}
+    if isinstance(value, dict):
+        return {"type": "dict", "keys": sorted(str(k) for k in value.keys())[:8]}
+    if isinstance(value, list):
+        return {"type": "list", "length": len(value)}
+    if value is None:
+        return {"type": "none"}
+    return {"type": type(value).__name__}
+
+
+def _parse_response(resp, stage: str):
+    """解析响应 JSON；非 JSON（如网关返回纯文本 Invalid Signature）返回脱敏错误信息。"""
+    try:
+        data = resp.json()
+    except ValueError:
+        return None, {
+            "httpStatus": resp.status_code,
+            "error": _short(resp.text) or "响应体为空",
+        }
+    if not isinstance(data, dict):
+        return None, {
+            "httpStatus": resp.status_code,
+            "error": f"响应不是 JSON 对象（{type(data).__name__}）",
+        }
+    return data, None
+
+
 class LynkCoShareClient:
     def __init__(self, token: str):
         if not token:
             raise ValueError("token 不能为空")
         self.token = token if token.startswith("bearer") else f"bearer{token}"
         self.session = requests.Session()
+        self._context = {}
 
     def _request(self, method: str, path: str, **kwargs) -> requests.Response:
         """走已验证的 App 原生签名体系请求分享/广场接口。"""
@@ -152,6 +210,12 @@ class LynkCoShareClient:
             )
         return resp
 
+    def account_context(self) -> dict:
+        """当前 token 的 accountId / tenantId（供极验 security/config 与 validate 使用）。"""
+        if not self._context.get("accountId"):
+            self._context = fetch_account_context(self.token, session=self.session)
+        return self._context
+
     def get_latest_article(self) -> dict:
         """翻页查找探索广场文章流，命中第一篇"文章"即返回 {"articleId", "title"}，失败/未找到时返回空 dict 并打印警告日志。"""
         for page_no in range(1, EXPLORE_SQUARE_PAGE_COUNT + 1):
@@ -162,9 +226,11 @@ class LynkCoShareClient:
                 found = _find_article(resp_json)
                 if found:
                     return found
+                # 单页未命中是常态（首屏多为动态/广告），降为信息日志；
+                # 只有翻完全部页面仍未命中时才在下面统一告警。
                 print(
-                    f"[警告] get_latest_article: 第 {page_no} 页未命中\"文章\"类型内容，"
-                    f"接口返回 code={resp_json.get('code')!r}"
+                    f"[信息] get_latest_article: 第 {page_no}/{EXPLORE_SQUARE_PAGE_COUNT} 页未命中"
+                    f"\"文章\"类型内容，code={resp_json.get('code')!r}"
                 )
             except Exception as e:
                 print(f"[警告] get_latest_article: 第 {page_no} 页请求异常: {e}")
@@ -178,6 +244,9 @@ class LynkCoShareClient:
         AppKey 签名）。请求头 risk_request_info 里携带了被分享文章的 id，之后必须原样
         作为 businessNo 传给 share_reporting()，网关会校验两者一致，否则虽返回 success
         但不会真正加分。
+
+        风控要求人机校验时返回 `{"code":"share.need.validate.check","data":{...}}`，
+        这里的 data 是校验配置对象（combineType/productCodes），不是分享码。
 
         参数:
             article_id: 被分享文章/内容的 id，不传则用 DEFAULT_SHARE_ARTICLE_ID 兜底（推荐
@@ -203,17 +272,133 @@ class LynkCoShareClient:
             "os": "13",
         }
         if account_id:
-            extra_headers["gl_user_id"] = account_id
+            extra_headers["gl_user_id"] = str(account_id)
         resp = self._native_request("GET", EP_GET_SHARE_CODE, extra_headers=extra_headers)
-        return resp.json()
+        payload, error = _parse_response(resp, "getShareCode")
+        if error:
+            print(f"[警告] getShareCode 响应无法解析: HTTP {error['httpStatus']} {error['error']}")
+            return {"code": "http.error", "message": error["error"], **error}
+        return payload
+
+    def _auto_validate(self, account_id: str = None, auto_validate: bool = None) -> dict:
+        """极验 V4 自动打码 + 回填校验；未配置打码服务时返回需要人工验证。"""
+        config = load_captcha_config()
+        if auto_validate is False or not config.enabled:
+            print(
+                "[提示] getShareCode 要求极验 V4 人机校验，但未配置打码服务"
+                "（LYNKCO_CAPTCHA_PROVIDER / LYNKCO_CAPTCHA_API_KEY），"
+                "跳过自动打码，请在 App 内手动完成一次验证后重试。"
+            )
+            return {"ok": False, "needManualValidation": True, "reason": "solver_not_configured"}
+        try:
+            context = self.account_context()
+            result = solve_share_validation(
+                self.token,
+                account_id=str(account_id or context["accountId"]),
+                tenant_id=context.get("tenantId", ""),
+                session=self.session,
+                solver_config=config,
+            )
+        except GeetestValidationError as exc:
+            print(f"[警告] 极验自动校验失败（{exc.stage}）：{exc}")
+            reason = "context_error" if exc.stage == "accountInfo" else "solver_error"
+            return {
+                "ok": False, "needManualValidation": True, "reason": reason,
+                "stage": exc.stage, "code": exc.code, "message": str(exc),
+            }
+        except Exception as exc:  # 网络/未知异常也要落到"需人工验证"，不能中断签到流程
+            print(f"[警告] 极验自动校验异常: {exc}")
+            return {
+                "ok": False, "needManualValidation": True, "reason": "solver_error",
+                "stage": "solve", "message": str(exc),
+            }
+        print(f"[信息] 极验 V4 自动校验通过（{result.get('provider')}, "
+              f"第 {result.get('attempts')} 轮, certifyId={result.get('certifyId')}）")
+        return {"ok": True, "reason": "solved", **result}
+
+    def ensure_share_code(self, article_id: str = None, account_id: str = None,
+                          auto_validate: bool = None) -> dict:
+        """
+        取分享码，并在遇到 `share.need.validate.check` 时自动打码后重取。
+
+        返回统一结构：
+            {"ok": True, "shareCode": str, "rounds": [...], "validation": {...}|None}
+            {"ok": False, "stage": "validate"|"getShareCode", "code": str,
+             "needManualValidation": bool, "message": str, ...}
+
+        只有 data 为**非空字符串**才算取到分享码；对象（校验配置）一律不向上传，
+        避免把 dict 当成 shareCode 去签名/拼 URL（这正是 12-12 失败的直接原因）。
+        """
+        article_id = article_id or DEFAULT_SHARE_ARTICLE_ID
+        rounds = []
+        validation = None
+
+        for round_no in range(1, GET_SHARE_CODE_MAX_ROUNDS + 1):
+            payload = self.get_share_code(article_id=article_id, account_id=account_id)
+            code = "" if payload.get("code") is None else str(payload.get("code"))
+            data = payload.get("data")
+            rounds.append({"round": round_no, "code": code, "data": _describe(data)})
+
+            if _business_ok(code) and isinstance(data, str) and data.strip():
+                return {"ok": True, "shareCode": data.strip(), "rounds": rounds,
+                        "validation": validation}
+
+            if code == SHARE_VALIDATE_CHECK_CODE:
+                print(f"[信息] getShareCode 要求极验 V4 校验（第 {round_no} 轮）："
+                      f"productCodes={((data or {}).get('productCodes') if isinstance(data, dict) else None)}")
+                if round_no >= GET_SHARE_CODE_MAX_ROUNDS:
+                    # 校验明明通过了却还被要求再验：如实告知，不要显示"已自动通过"
+                    rejected = dict(validation or {})
+                    if rejected.get("ok"):
+                        rejected["reason"] = "still_required"
+                    return {
+                        "ok": False, "stage": "validate", "code": code,
+                        "needManualValidation": True, "rounds": rounds,
+                        "validation": rejected or None,
+                        "message": "已自动完成极验校验，但取码仍要求再次校验",
+                    }
+                validation = self._auto_validate(account_id, auto_validate)
+                if not validation.get("ok"):
+                    return {
+                        "ok": False, "stage": "validate", "code": code,
+                        "needManualValidation": validation.get("needManualValidation", True),
+                        "rounds": rounds, "validation": validation,
+                        "message": validation.get("message") or "需要在 App 内完成一次极验校验",
+                    }
+                if account_id is None:
+                    account_id = self._context.get("accountId")
+                continue
+
+            # 其他业务失败：记录业务码与 data 类型，不把对象当分享码使用
+            return {
+                "ok": False, "stage": "getShareCode", "code": code,
+                "data": _describe(data),
+                "message": _short(payload.get("message") or ""),
+                "rounds": rounds, "validation": validation,
+            }
+
+        # 循环结构上不可达，兜底保证返回值形状一致
+        return {"ok": False, "stage": "getShareCode", "code": "unknown",
+                "rounds": rounds, "validation": validation,
+                "message": "取码轮次异常结束"}
 
     def share_reporting(self, share_code: str, business_no: str = None,
-                         first_classification: str = "文章", second_classification: str = "") -> dict:
+                        first_classification: str = "文章", second_classification: str = "") -> dict:
         """
         分享上报（POST /app/v1/task/shareReporting?shareCode=<shareCode>，Origin 需为
         https://h5.lynkco.com）。网关会校验 businessNo 与 getShareCode 时的文章 id 是否
         一致。返回 success 不代表真正加分成功，需自行对比 myEnergy 的 point 字段确认。
+
+        非 JSON 响应（例如 HTTP 400 纯文本 Invalid Signature）会返回
+        `{"code":"http.error","httpStatus":400,"error":"Invalid Signature"}`，
+        不再抛 JSON 解析异常覆盖真实原因。
         """
+        if not isinstance(share_code, str) or not share_code.strip():
+            return {
+                "code": "invalid.shareCode",
+                "httpStatus": None,
+                "error": f"shareCode 必须是字符串，收到 {type(share_code).__name__}",
+            }
         business_no = business_no or DEFAULT_SHARE_ARTICLE_ID
         body = {
             "businessNo": business_no,
@@ -228,29 +413,46 @@ class LynkCoShareClient:
             json=body,
             extra_headers={"Origin": H5_SHARE_ORIGIN, "Referer": H5_SHARE_ORIGIN + "/"},
         )
-        return resp.json()
+        payload, error = _parse_response(resp, "shareReporting")
+        if error:
+            return {"code": "http.error", "message": error["error"], **error}
+        return payload
+
+    def _three_step(self, share_code: str, endpoint: str, body: dict, stage: str) -> dict:
+        """完整三步法的单步请求，非 JSON 时返回带 httpStatus 的错误结构。"""
+        if not isinstance(share_code, str) or not share_code.strip():
+            return {"code": "invalid.shareCode", "error": "shareCode 必须是字符串"}
+        resp = self._request("POST", endpoint, json=body)
+        payload, error = _parse_response(resp, stage)
+        if error:
+            return {"code": "http.error", "message": error["error"], **error}
+        return payload
 
     def share_lookup(self, share_code: str) -> dict:
         """（完整三步法-第1步）通过 shareCode 反查分享人 userId"""
-        resp = self._request("POST", EP_SHARE_LOOKUP, json={"shareCode": share_code})
-        return resp.json()
+        return self._three_step(share_code, EP_SHARE_LOOKUP,
+                                {"shareCode": share_code}, "shareLookup")
 
     def share_check(self, content_id: str, share_code: str) -> dict:
         """（完整三步法-第2步）分享前置校验"""
-        resp = self._request("POST", EP_SHARE_CHECK, json={"contentId": content_id, "shareCode": share_code})
-        return resp.json()
+        return self._three_step(share_code, EP_SHARE_CHECK,
+                                {"contentId": content_id, "shareCode": share_code}, "shareCheck")
 
     def share_report(self, content_id: str, share_code: str) -> dict:
         """（完整三步法-第3步）真正上报分享、加能量体"""
-        resp = self._request("POST", EP_SHARE_REPORT, json={"contentId": content_id, "shareCode": share_code})
-        return resp.json()
+        return self._three_step(share_code, EP_SHARE_REPORT,
+                                {"contentId": content_id, "shareCode": share_code}, "shareReport")
 
     def do_share(self, article_id: str = None, account_id: str = None,
-                 content_id: str = None, use_simple: bool = True) -> dict:
+                 content_id: str = None, use_simple: bool = True,
+                 auto_validate: bool = None) -> dict:
         """
         执行一次完整的分享任务，自动编排 get_share_code -> share_reporting 两步法，
         use_simple=False 或两步法失败且提供了 content_id 时回退到 lookup->check->report
-        完整三步法。返回 {"ok": bool, "via": "simple"|"full", "detail": {...}}。
+        完整三步法。返回 {"ok": bool, "via": "simple"|"full", "stage": ..., "detail": {...}}。
+
+        遇到极验校验要求时：配置了 2captcha/capsolver 会自动打码后重取样分享码；
+        未配置或打码失败则返回 needManualValidation=True，并跳过上报。
 
         未显式传入 article_id 时自动调用 get_latest_article() 取最新文章，失败则回退到
         DEFAULT_SHARE_ARTICLE_ID（无标题），分享成功时返回值会带上 "articleId"/"articleTitle"。
@@ -266,67 +468,95 @@ class LynkCoShareClient:
                 print(f"[警告] do_share: 未获取到动态文章，回退使用 DEFAULT_SHARE_ARTICLE_ID={article_id}")
 
         if use_simple:
-            try:
-                code_info = self.get_share_code(article_id=article_id, account_id=account_id)
-                share_code = code_info.get("data") or ""
-                if not share_code:
-                    raise RuntimeError(f"getShareCode 未返回有效 shareCode: {code_info}")
+            state = self.ensure_share_code(article_id=article_id, account_id=account_id,
+                                           auto_validate=auto_validate)
+            if not state.get("ok"):
+                return {
+                    "ok": False, "via": "simple", "stage": state.get("stage"),
+                    "needManualValidation": bool(state.get("needManualValidation")),
+                    "articleId": article_id, "articleTitle": article_title,
+                    "detail": {
+                        "message": state.get("message") or "取分享码失败",
+                        "code": state.get("code"),
+                        "data": state.get("data"),
+                        "rounds": state.get("rounds"),
+                        "validation": state.get("validation"),
+                    },
+                }
 
-                result = self.share_reporting(share_code, business_no=article_id)
-                if str(result.get("code")) in ("200", "success"):
-                    return {
-                        "ok": True, "via": "simple",
+            share_code = state["shareCode"]
+            result = self.share_reporting(share_code, business_no=article_id)
+            detail = {"getShareCode": {"code": "success", "rounds": state.get("rounds"),
+                                       "validation": state.get("validation")},
+                      "shareReporting": result}
+            if _business_ok(result.get("code")):
+                return {"ok": True, "via": "simple", "stage": "shareReporting",
                         "articleId": article_id, "articleTitle": article_title,
-                        "detail": {"getShareCode": code_info, "shareReporting": result},
-                    }
-                # 后端明确返回"已分享过"之类信息也视为成功（幂等）
-                msg = result.get("message", "")
-                if any(k in msg for k in ("已分享", "已领取", "今日已", "已结束")):
-                    return {
-                        "ok": True, "via": "simple",
+                        "detail": detail}
+            # 后端明确返回"已分享过"之类信息也视为成功（幂等）
+            msg = str(result.get("message") or "")
+            if any(k in msg for k in _IDEMPOTENT_HINTS):
+                return {"ok": True, "via": "simple", "stage": "shareReporting",
                         "articleId": article_id, "articleTitle": article_title,
-                        "detail": {"getShareCode": code_info, "shareReporting": result},
-                    }
-            except Exception as e:
-                if not content_id:
-                    return {"ok": False, "via": "simple", "detail": {"message": f"简化两步法失败: {e}"}}
-                # 简化接口异常且提供了 content_id 时继续尝试完整三步法
+                        "detail": detail}
+            if not content_id:
+                return {"ok": False, "via": "simple", "stage": "shareReporting",
+                        "articleId": article_id, "articleTitle": article_title,
+                        "detail": detail}
+            # 简化上报失败但提供了 content_id：继续尝试完整三步法
 
         share_code_for_full = None
-        try:
-            share_code_for_full = (self.get_share_code(article_id=article_id, account_id=account_id).get("data") or "")
-        except Exception:
-            pass
+        if content_id:
+            state = self.ensure_share_code(article_id=article_id, account_id=account_id,
+                                           auto_validate=auto_validate)
+            if not state.get("ok"):
+                return {
+                    "ok": False, "via": "full", "stage": state.get("stage"),
+                    "needManualValidation": bool(state.get("needManualValidation")),
+                    "articleId": article_id, "articleTitle": article_title,
+                    "detail": {"message": state.get("message") or "取分享码失败",
+                               "code": state.get("code"), "rounds": state.get("rounds"),
+                               "validation": state.get("validation")},
+                }
+            share_code_for_full = state["shareCode"]
+        else:
+            return {
+                "ok": False, "via": "simple", "stage": "getShareCode",
+                "articleId": article_id, "articleTitle": article_title,
+                "detail": {"message": "简化两步法未成功，且未提供 content_id 无法回退到完整三步法"},
+            }
 
-        if not content_id:
-            return {"ok": False, "via": "simple", "detail": {"message": "简化两步法未成功，且未提供 content_id 无法回退到完整三步法"}}
-
-        lookup_result = self.share_lookup(share_code_for_full or "")
-        check_result = self.share_check(content_id, share_code_for_full or "")
-        report_result = self.share_report(content_id, share_code_for_full or "")
-        ok = str(report_result.get("code")) in ("200", "success")
-        msg = report_result.get("message", "")
-        if not ok and any(k in msg for k in ("已分享", "已领取", "今日已", "已结束")):
+        lookup_result = self.share_lookup(share_code_for_full)
+        check_result = self.share_check(content_id, share_code_for_full)
+        report_result = self.share_report(content_id, share_code_for_full)
+        ok = _business_ok(report_result.get("code"))
+        msg = str(report_result.get("message") or "")
+        if not ok and any(k in msg for k in _IDEMPOTENT_HINTS):
             ok = True
         return {
             "ok": ok,
             "via": "full",
+            "stage": "shareReport",
             "articleId": article_id, "articleTitle": article_title,
             "detail": {"lookup": lookup_result, "check": check_result, "report": report_result},
         }
 
 
-def run_auto_share(token: str) -> dict:
+def run_auto_share(token: str, auto_validate: bool = None) -> dict:
     """供 lynkco_sign.py / lynkco_daily_tasks.py 调用的便捷封装：执行一次分享，打印结果。"""
     print("\n=== 执行分享任务 ===")
     client = LynkCoShareClient(token)
     try:
-        share_result = client.do_share()
+        share_result = client.do_share(auto_validate=auto_validate)
         print(json.dumps(mask_sensitive(share_result), ensure_ascii=False, indent=2))
         if share_result.get("ok"):
             print("\n分享任务成功！")
         else:
-            print(f"\n分享任务失败: {share_result.get('detail')}")
+            detail = share_result.get("detail") or {}
+            if share_result.get("needManualValidation"):
+                print(f"\n分享任务暂停：{detail.get('message')}；请在 App 内完成验证后重试。")
+            else:
+                print(f"\n分享任务失败（{share_result.get('stage') or 'unknown'}）: {detail.get('message')}")
         return share_result
     except Exception as e:
         print(f"[警告] 分享任务执行失败: {e}")

@@ -26,7 +26,7 @@ from lynkco_common import (
     IOS_DEVICE_MODEL,
     NATIVE_BASE_URL,
     build_ios_signature,
-    build_native_signature,
+    build_ios_signature_with_appcode,
     env_value,
     build_native_app_headers,
     load_env_data,
@@ -180,13 +180,12 @@ def get_security_config(device_id: str) -> dict:
     query = {"type": "GEE_TEST_V4"}
     # loginAppCode 只服务于滑块登录；在实际调用接口时才读取，避免
     # refreshToken 续期/每日任务仅导入本模块就被这项可选配置阻塞。
-    ca_headers = {"x-ca-appcode": lynkco_common.LOGIN_APP_CODE}
-    headers = build_native_signature(
+    # 登录阶段尚无 token：include_token=False 让签名集合保持
+    # x-ca-appcode,x-ca-key,x-ca-nonce,x-ca-timestamp（分享链路才带 token）。
+    headers = build_ios_signature_with_appcode(
         "GET", path, query=query,
-        accept="application/json; charset=utf-8",
         content_type="application/x-www-form-urlencoded; charset=utf-8",
-        signature_headers_order="x-ca-appcode,x-ca-nonce,x-ca-key,x-ca-timestamp",
-        extra_ca_headers=ca_headers,
+        include_token=False,
     )
     headers["ca_version"] = "1"
     headers["tenantid"] = "569001643002"
@@ -217,14 +216,8 @@ def validate_geetest(device_id: str, lot_number: str, captcha_output: str,
 
     # loginAppCode 只服务于滑块登录；在实际调用接口时才读取，避免
     # refreshToken 续期/每日任务仅导入本模块就被这项可选配置阻塞。
-    ca_headers = {"x-ca-appcode": lynkco_common.LOGIN_APP_CODE}
-    headers = build_native_signature(
-        "POST", path,
-        accept="application/json; charset=utf-8",
-        content_type="application/json; charset=utf-8",
-        signature_headers_order="x-ca-appcode,x-ca-nonce,x-ca-key,x-ca-timestamp",
-        body=body_bytes,
-        extra_ca_headers=ca_headers,
+    headers = build_ios_signature_with_appcode(
+        "POST", path, body=body_bytes, include_token=False,
     )
     headers["ca_version"] = "1"
     headers["tenantid"] = "569001643002"

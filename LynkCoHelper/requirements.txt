@@ -1,3 +1,6 @@
 requests>=2.31.0
 pycryptodome>=3.19.0
 Pillow>=10.0.0
+# 极验 V4 本地浏览器打码（provider=local）用 CDP 驱动 Chrome，可选项
+# websocket-client: 仅 local provider 需要
+websocket-client>=1.6.0

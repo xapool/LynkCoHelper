@@ -6,7 +6,9 @@
     - lynkco_common.py       签名算法 + 公共常量 + env.json 读写（基础模块）
     - lynkco_login.py        token 获取统一入口 load_token()，另含账号密码/短信验证码全流程登录
     - lynkco_sign.py         每日签到逻辑
-    - lynkco_share.py        分享任务逻辑（可选功能）
+    - lynkco_share.py        分享任务逻辑（可选功能），含极验风控分支编排
+    - lynkco_captcha.py      极验 V4 打码服务客户端（CapSolver / 2Captcha）
+    - lynkco_geetest.py      /auth/v1/security/* 取配置、回填极验 V4 校验
     - lynkco_notify.py       多渠道推送工具
     - lynkco_daily_tasks.py  每日任务顶层入口：编排签到+分享+积分查询并推送结果
 

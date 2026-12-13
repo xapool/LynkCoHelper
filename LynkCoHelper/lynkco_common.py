@@ -10,7 +10,8 @@ env.json 结构（四个子对象）：
                 "tokenExpireAt": ""},
       "secrets": {"nativeAppKey": "", "nativeAppSecret": "", "nativeAppCode": "",
                   "loginAppCode": ""},
-      "notify": {"barkKey": "", "feiShuWebhook": "", "dingTalkWebhook": "", "weComWebhook": ""},
+      "notify": {"barkKey": "", "feiShuWebhook": "", "dingTalkWebhook": "", "weComWebhook": "",
+                 "telegramBotToken": "", "telegramChatId": ""},
       "ai": {"provider": "chatanywhere", "model": "gpt-4o-mini", "apiKey": ""}
     }
 
@@ -95,6 +96,11 @@ IOS_OS_VERSION = "27.0.1"
 MAX_COMMENT_CHARS = 500
 AI_PROMPT_MAX_CHARS = 50
 IOS_SIGNATURE_HEADERS = "X-Ca-Key,X-Ca-Nonce,X-Ca-Signature-Method,X-Ca-Timestamp,X-Ca-Version,token"
+# /auth/v1/security/* 的签名头集合（与上面 iOS 分享链路的 header 名大小写不同，
+# 且 token / x-ca-appcode 都参与签名）。抓包逐字节验证见 lynkco_common 说明。
+SECURITY_SIGNATURE_HEADERS = "x-ca-appcode,x-ca-nonce,x-ca-key,token,x-ca-timestamp"
+# 未登录阶段（滑块登录取配置/校验）还没拿到 token，App 的声明串里也不含 token。
+SECURITY_SIGNATURE_HEADERS_NO_TOKEN = "x-ca-appcode,x-ca-nonce,x-ca-key,x-ca-timestamp"
 
 
 def _build_native_device_headers() -> dict:
@@ -204,7 +210,9 @@ def build_native_signature(method: str, path: str, query: dict = None,
                             signature_headers_order: str = "x-ca-nonce,x-ca-timestamp,x-ca-key",
                             body: bytes = None,
                             extra_ca_headers: dict = None,
-                            signature_header_items=None) -> dict:
+                            signature_header_items=None,
+                            nonce: str = None, timestamp: str = None,
+                            date_str: str = None) -> dict:
     """
     复刻领克 App 原生 SDK 访问 app-services.lynkco.com.cn 网关的签名逻辑，
     对照阿里云官方 SDK `SignUtil.buildStringToSign` 实现：
@@ -219,12 +227,14 @@ def build_native_signature(method: str, path: str, query: dict = None,
             并返回该列表的函数，可自定义参与签名的 header 集合/顺序/大小写。
         body: 传入则计算 Content-MD5 = Base64(MD5(body))，部分登录接口会校验，
             默认接口（refresh/getShareCode）无需传。
+        nonce / timestamp / date_str: 仅离线测试时用于注入抓包中的固定值，
+            平时留空即按当前时间生成。
 
     签名 = Base64(HMAC-SHA256(待签名字符串, appSecret))
     """
-    nonce = str(uuid.uuid4())
-    timestamp = str(int(time.time() * 1000))
-    date_str = _format_gmt_date()
+    nonce = nonce or str(uuid.uuid4())
+    timestamp = timestamp or str(int(time.time() * 1000))
+    date_str = date_str or _format_gmt_date()
 
     content_md5 = ""
     if body:
@@ -277,6 +287,60 @@ def build_native_signature(method: str, path: str, query: dict = None,
     return result
 
 
+def build_ios_signature_with_appcode(method: str, path: str, token: str = "", query: dict = None,
+                                     body: bytes = None,
+                                     accept: str = "application/json; charset=utf-8",
+                                     content_type: str = "application/json; charset=utf-8",
+                                     app_code: str = None,
+                                     include_token: bool = True,
+                                     nonce: str = None, timestamp: str = None,
+                                     date_str: str = None) -> dict:
+    """
+    复刻 App 4.2.x 访问 `auth/v1/security/*` 时的签名头，参与签名的 header 集合为
+    `x-ca-appcode,x-ca-nonce,x-ca-key,token,x-ca-timestamp`（按字典序拼接）：
+
+        token:bearer<token>
+        x-ca-appcode:SWGeelyCode
+        x-ca-key:203760416
+        x-ca-nonce:<uuid4>
+        x-ca-timestamp:<ms>
+
+    与 build_ios_signature() 的差别仅在于多带 x-ca-appcode 且 token 参与签名，
+    2026-12-12 抓包（mitm/share-geetestv4.mitm 流 267/293）逐字节验证过。
+    include_token=False 用于滑块登录阶段（此时还没有 token，App 的
+    x-ca-signature-headers 声明串里也不含 token）。
+
+    nonce/timestamp/date_str 仅供离线测试注入抓包固定值。
+    """
+    normalized_token = token or ""
+    sign_token = include_token and bool(normalized_token)
+
+    def signature_items(nonce_value, timestamp_value):
+        # 顺序即参与签名的拼接顺序，必须是 header 名字典序：token < x-ca-appcode ...
+        items = []
+        if sign_token:
+            items.append(("token", normalized_token))
+        items += [
+            ("x-ca-appcode", app_code or _get_secret("LOGIN_APP_CODE")),
+            ("x-ca-key", _get_secret("NATIVE_APP_KEY")),
+            ("x-ca-nonce", nonce_value),
+            ("x-ca-timestamp", timestamp_value),
+        ]
+        return items
+
+    headers = build_native_signature(
+        method, path, query=query, accept=accept, content_type=content_type,
+        body=body,
+        signature_headers_order=(SECURITY_SIGNATURE_HEADERS if sign_token
+                                 else SECURITY_SIGNATURE_HEADERS_NO_TOKEN),
+        signature_header_items=signature_items,
+        nonce=nonce, timestamp=timestamp, date_str=date_str,
+    )
+    headers.pop("_nonce", None)
+    headers.pop("_timestamp", None)
+    return headers
+
+
 def build_ios_signature(method: str, path: str, token: str = "", query: dict = None,
                         body: bytes = None,
                         accept: str = "application/json",
@@ -306,17 +370,20 @@ def build_ios_signature(method: str, path: str, token: str = "", query: dict = N
 
 def load_env_data() -> dict:
     """读取 env.json，返回标准配置节；缺失节使用空 dict。"""
+    empty = {"user": {}, "secrets": {}, "notify": {}, "ai": {}, "captcha": {}}
     if not os.path.exists(ENV_FILE):
-        return {"user": {}, "secrets": {}, "notify": {}, "ai": {}}
+        return empty
     with open(ENV_FILE, "r", encoding="utf-8") as f:
         data = json.load(f)
     if not isinstance(data, dict):
-        return {"user": {}, "secrets": {}, "notify": {}, "ai": {}}
+        return empty
     return {
         "user": data.get("user") or {},
         "secrets": data.get("secrets") or {},
         "notify": data.get("notify") or {},
         "ai": data.get("ai") or {},
+        # 极验 V4 自动打码（2captcha/capsolver）配置，见 lynkco_captcha.py
+        "captcha": data.get("captcha") or {},
     }
 
 

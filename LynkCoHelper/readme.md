@@ -4,7 +4,7 @@
 
 ## 简介
 
-领克 App「我的-签到」自动化脚本，支持每日签到、签到状态、成长等级、任务进度、分享任务、积分查询，并可通过 Bark、飞书、钉钉、企业微信推送结果。
+领克 App「我的-签到」自动化脚本，支持每日签到、签到状态、成长等级、任务进度、分享任务、积分查询，并可通过 Bark、飞书、钉钉、企业微信、Telegram推送结果。
 
 模块划分：
 
@@ -13,8 +13,11 @@
 | `lynkco_common.py` | 签名算法 + 公共常量 + `env.json` 读写 |
 | `lynkco_login.py` | token 获取统一入口 `load_token()`，含账号密码/短信验证码全流程登录 |
 | `lynkco_sign.py` | 每日签到逻辑 |
-| `lynkco_share.py` | 分享任务逻辑（可选功能） |
-| `lynkco_notify.py` | Bark、飞书、钉钉、企业微信推送工具 |
+| `lynkco_share.py` | 分享任务逻辑（可选功能），含极验风控分支编排 |
+| `lynkco_captcha.py` | 极验 V4 打码服务客户端（CapSolver / 2Captcha） |
+| `lynkco_geetest.py` | `/auth/v1/security/*` 取配置、回填校验（极验 V4） |
+| `lynkco_local_solver.py` | 极验 V4 本地浏览器打码（provider=local，白标部署兜底） |
+| `lynkco_notify.py` | Bark、飞书、钉钉、企业微信、Telegram推送工具 |
 | `lynkco_daily_tasks.py` | 顶层入口：编排签到 + 分享 + 积分查询并推送结果 |
 
 ## AppSecret 自动提取
@@ -78,14 +81,24 @@ pip install -r requirements.txt
     "barkKey": "",
     "feiShuWebhook": "",
     "dingTalkWebhook": "",
-    "weComWebhook": ""
+    "weComWebhook": "",
+    "telegramBotToken": "",
+    "telegramChatId": ""
+  },
+  "captcha": {
+    "provider": "",
+    "apiKey": "",
+    "websiteUrl": "https://captcha4.geely.com/www/gt4-index.html",
+    "proxy": "",
+    "maxWaitSeconds": 180
   }
 }
 ```
 
 - `user`：账号相关凭据（token 至少需要一个，见下）。
 - `secrets`：领克 App 的应用级签名密钥（非个人凭证，但代码中不内置，必须自行配置），获取方式：运行 `tools/extract_appsecret_*.py` 自动提取，或抓包分析。每个字段都支持用同名大写环境变量覆盖（如 `LYNKCO_NATIVE_APP_KEY`）；也可用一个整合环境变量 `LYNKCO_APP_SECRETS`（值为与 `secrets` 结构相同的 JSON 字符串）一次性提供全部 4 个字段，适合 CI 只想配置一个 Secret 的场景（优先级：单独字段环境变量 > `LYNKCO_APP_SECRETS` > `env.json`）。均未配置时程序会直接报错退出。
-- `notify`：推送相关配置。支持 `barkKey`、`feiShuWebhook`、`dingTalkWebhook`、`weComWebhook`，也可使用环境变量 `LYNKCO_BARK_KEY`、`LYNKCO_FEISHU_WEBHOOK`、`LYNKCO_DINGTALK_WEBHOOK`、`LYNKCO_WECOM_WEBHOOK` 覆盖。未配置的渠道会跳过。
+- `captcha`：分享风控极验 V4 的自动打码配置，`provider` 取 `capsolver` / `twocaptcha` / `local`，`apiKey` 为平台 Key（也可用 `LYNKCO_CAPTCHA_PROVIDER` / `LYNKCO_CAPTCHA_API_KEY` 覆盖）。留空则遇到校验要求时改为提示人工验证，不影响签到与其他任务。`local` 用本机 Chrome 打开白标挑战页解滑块（领克是白标部署，两家第三方服务都加载不到），需要 Chrome 与 `websocket-client`，可用 `LYNKCO_CHROME_BIN` 指定浏览器路径。
+- `notify`：推送相关配置。支持 `barkKey`、`feiShuWebhook`、`dingTalkWebhook`、`weComWebhook`、`telegramBotToken`、`telegramChatId`，也可使用环境变量 `LYNKCO_BARK_KEY`、`LYNKCO_FEISHU_WEBHOOK`、`LYNKCO_DINGTALK_WEBHOOK`、`LYNKCO_WECOM_WEBHOOK`、`LYNKCO_TELEGRAM_BOT_TOKEN`、`LYNKCO_TELEGRAM_CHAT_ID` 覆盖。未配置的渠道会跳过。
 
 ### 3. 获取 token
 
@@ -105,6 +118,8 @@ python3 lynkco_daily_tasks.py    # 签到 + 分享 + 状态查询 + 按配置推
 
 分享任务（`lynkco_share.py`）每日有加分次数上限，接口返回成功不代表真正加分，重复调用不会重复加分。
 
+分享取码偶尔会被风控要求极验 V4 人机校验（`share.need.validate.check`）。配置 `captcha` 后脚本会自动打码并回填校验；未配置则停在"需人工验证"，不会提交上报。链路与验收方式见 [`docs/2026-12-12-geetest-v4-autosolve.md`](../../docs/2026-12-12-geetest-v4-autosolve.md)。
+
 可选环境变量：
 
 | 变量 | 说明 |
@@ -113,13 +128,43 @@ python3 lynkco_daily_tasks.py    # 签到 + 分享 + 状态查询 + 按配置推
 | `LYNKCO_FEISHU_WEBHOOK` | 飞书自定义机器人 Webhook，可选 |
 | `LYNKCO_DINGTALK_WEBHOOK` | 钉钉自定义机器人 Webhook，可选 |
 | `LYNKCO_WECOM_WEBHOOK` | 企业微信机器人 Webhook，可选 |
+| `LYNKCO_TELEGRAM_BOT_TOKEN` | Telegram Bot Token，与 Chat ID 配套使用 |
+| `LYNKCO_TELEGRAM_CHAT_ID` | Telegram 目标聊天 ID，与 Bot Token 配套使用 |
 | `LYNKCO_ENERGY_DELAY` | 签到/分享后查询积分前的等待秒数，默认 5 |
 | `LYNKCO_BARK_ICON` | Bark 推送使用的自定义图标 URL，可选 |
 | `LYNKCO_TIMEOUT` | 领克接口统一请求超时秒数，默认 30 |
 | `LYNKCO_RETRIES` | 领克接口超时/断连重试次数，默认 2 |
+| `LYNKCO_CAPTCHA_PROVIDER` | 打码服务：`capsolver` 或 `twocaptcha`，留空则不做自动打码 |
+| `LYNKCO_CAPTCHA_API_KEY` | 打码平台 API Key（也可写入 `env.json` 的 `captcha.apiKey`） |
+| `LYNKCO_CAPTCHA_WEBSITE_URL` | 提交给打码服务的站点标识，默认极验挑战页 |
+| `LYNKCO_CAPTCHA_PROXY` | 可选，打码服务侧走代理（`http://user:pass@host:port` / `socks5://…`） |
+| `LYNKCO_CAPTCHA_MAX_WAIT` | 打码轮询上限秒数，默认 180 |
+| `LYNKCO_CAPTCHA_ATTEMPTS` | local 方案的拖拽重试次数，默认 4 |
+| `LYNKCO_CHROME_BIN` | local 方案使用的 Chrome 路径，默认 `google-chrome` |
 | `LYNKCO_AI_TIMEOUT` | AI 请求超时秒数，默认 60 |
 
 每日通知包含今日签到状态、连续签到/签到卡、成长等级与成长值、积分变化和任务进度。配置了哪些渠道就发送哪些渠道，单个渠道失败不会影响任务结果。
+
+### Telegram 通知
+
+在 `env.json` 的 `notify` 中填写 `telegramBotToken`（BotFather 提供的 Bot Token）和 `telegramChatId`（目标会话的 `chat_id`）。私聊 ID 和群组的负数 ID 可以填字符串或 JSON 整数，也可填写目标频道的 `@username`。两个字段均留空时跳过推送，仅填写一个时会提示配置不完整。
+
+```json
+{
+  "notify": {
+    "telegramBotToken": "你的 Bot Token",
+    "telegramChatId": "你的 chat_id"
+  }
+}
+```
+
+这段只是配置片段，请合并进现有 `notify`，保留账号及签名配置。环境变量 `LYNKCO_TELEGRAM_BOT_TOKEN` / `LYNKCO_TELEGRAM_CHAT_ID` 优先于文件。GitHub Actions 已接入同名 Secrets。
+
+私聊接收通知前，先在 Telegram 中打开机器人并发送 `/start`；发到群组或频道时，将机器人加入目标会话并授予发送消息所需权限。目标 ID 可从机器人收到的更新中确认，参见 [Telegram Bot API](https://core.telegram.org/bots/api#getupdates)。
+
+运行 `python3 lynkco_daily_tasks.py` 时，Telegram 会与其他已配置渠道一起推送。报告按纯文本发送（Markdown 标记原样保留），特殊字符不需要转义；超长报告自动分段，每段最多 4096 个 UTF-16 单元。实现使用 [sendMessage](https://core.telegram.org/bots/api#sendmessage)，同时检查 HTTP 状态与返回的 `ok`。单渠道失败不影响签到结果或其他渠道，分段发送失败时提示已发送段数，不自动重试以避免重复消息。
+
+Telegram 请求遵循 `requests` 的系统代理环境变量，例如 `HTTPS_PROXY`、`ALL_PROXY` 和 `NO_PROXY`；需要代理时在运行脚本的环境中设置。错误日志不会显示包含 Bot Token 的请求 URL。
 
 ### GRIC 车辆接口（独立配置）
 
@@ -157,7 +202,7 @@ python3 geely_gric.py hb            # 验证 GRIC 请求；需要有效凭据和
      {"nativeAppKey":"...","nativeAppSecret":"...","nativeAppCode":"...","loginAppCode":"..."}
      ```
      （如果不想合并配置，也可改用 4 个独立的 `LYNKCO_NATIVE_APP_KEY` 等 Secret，同时修改 workflow 中的 `env` 字段）。
-   - 可选：`LYNKCO_BARK_KEY`、`LYNKCO_FEISHU_WEBHOOK`、`LYNKCO_DINGTALK_WEBHOOK`、`LYNKCO_WECOM_WEBHOOK`（daily-tasks 的通知渠道）。
+   - 可选：`LYNKCO_BARK_KEY`、`LYNKCO_FEISHU_WEBHOOK`、`LYNKCO_DINGTALK_WEBHOOK`、`LYNKCO_WECOM_WEBHOOK`、`LYNKCO_TELEGRAM_BOT_TOKEN`、`LYNKCO_TELEGRAM_CHAT_ID`（daily-tasks 的通知渠道）。
 3. 可在 `Actions` 页面手动触发一次 workflow 验证。
 4. 仅配置 `LYNKCO_TOKEN` 时，token 失效后需要手动更新；配置 `refreshToken` 后可自动续期，仅需在其过期（约 30 天）时才需人工干预。
 

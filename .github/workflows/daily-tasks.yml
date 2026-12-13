@@ -44,6 +44,8 @@ jobs:
         LYNKCO_FEISHU_WEBHOOK: ${{ secrets.LYNKCO_FEISHU_WEBHOOK }}
         LYNKCO_DINGTALK_WEBHOOK: ${{ secrets.LYNKCO_DINGTALK_WEBHOOK }}
         LYNKCO_WECOM_WEBHOOK: ${{ secrets.LYNKCO_WECOM_WEBHOOK }}
+        LYNKCO_TELEGRAM_BOT_TOKEN: ${{ secrets.LYNKCO_TELEGRAM_BOT_TOKEN }}
+        LYNKCO_TELEGRAM_CHAT_ID: ${{ secrets.LYNKCO_TELEGRAM_CHAT_ID }}
         # App 共用签名密钥集合（JSON 字符串，详见 lynkco_common.py），必须配置，
         # 否则脚本会在计算签名时报错退出。字段名与 env.json 的 secrets 段一致：
         # {"nativeAppKey":"","nativeAppSecret":"","nativeAppCode":"",
@@ -51,6 +53,13 @@ jobs:
         LYNKCO_APP_SECRETS: ${{ secrets.LYNKCO_APP_SECRETS }}
         # Bark 推送图标 URL（可选项，不配则 Bark 使用默认图标）
         LYNKCO_BARK_ICON: ${{ secrets.LYNKCO_BARK_ICON }}
+        # 分享取码要求极验 V4 时的自动打码（可选）。provider 取 capsolver 或
+        # twocaptcha，不配置则遇到校验要求时暂停并提示人工在 App 内验证。
+        # 领克的极验是白标部署，第三方服务商加载不到，CI 推荐 provider=local
+        # （ubuntu-latest 自带 Chrome），不需要打码平台 Key。
+        LYNKCO_CAPTCHA_PROVIDER: ${{ vars.LYNKCO_CAPTCHA_PROVIDER || 'local' }}
+        LYNKCO_CAPTCHA_API_KEY: ${{ secrets.LYNKCO_CAPTCHA_API_KEY }}
+        LYNKCO_CAPTCHA_MAX_WAIT: ${{ vars.LYNKCO_CAPTCHA_MAX_WAIT || '180' }}
         LYNKCO_TIMEOUT: ${{ vars.LYNKCO_TIMEOUT || '30' }}
         LYNKCO_RETRIES: ${{ vars.LYNKCO_RETRIES || '2' }}
       run: |
