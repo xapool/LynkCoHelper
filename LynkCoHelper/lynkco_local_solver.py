@@ -226,12 +226,18 @@ class LocalBrowserSolver:
         self.config = config
         self.session = session or requests.Session()
         self.chrome = config.chrome_bin or os.environ.get("LYNKCO_CHROME_BIN") or DEFAULT_CHROME
+        # 依赖缺失时尽早提示（连接 CDP 或拉起浏览器时才报会让人误以为是配置问题）
+        if create_connection is None:
+            print(f"[警告] local provider 缺少 websocket-client：{_WEBSOCKET_IMPORT_ERROR}；"
+                  f"请 pip install 'websocket-client>=1.6.0'")
 
     # ---- 浏览器生命周期 ------------------------------------------------
     def _check_env(self):
         if create_connection is None:
             raise CaptchaSolverError(
-                f"local provider 需要 websocket-client（{_WEBSOCKET_IMPORT_ERROR}）",
+                f"local provider 需要 websocket-client（当前环境: {_WEBSOCKET_IMPORT_ERROR}）。"
+                f"请执行: pip install 'websocket-client>=1.6.0'  "
+                f"或 pip install -r requirements.txt",
                 provider="local", stage="config")
         path = shutil.which(self.chrome) or (self.chrome if os.path.exists(self.chrome) else None)
         if not path:
@@ -310,7 +316,9 @@ class LocalBrowserSolver:
         """
         if create_connection is None:
             raise CaptchaSolverError(
-                f"local provider 需要 websocket-client（{_WEBSOCKET_IMPORT_ERROR}）",
+                f"local provider 需要 websocket-client（当前环境: {_WEBSOCKET_IMPORT_ERROR}）。"
+                f"请执行: pip install 'websocket-client>=1.6.0'  "
+                f"或 pip install -r requirements.txt",
                 provider="local", stage="config")
         if endpoint.startswith(("ws://", "wss://")):
             # 直接给的 ws 地址同样要给出可诊断的错误，而不是把底层异常漏出去
@@ -408,35 +416,112 @@ class LocalBrowserSolver:
                                      provider="local", stage="browser")
         return proc, ws_url, tmp
 
-    @staticmethod
-    def _open_page(cdp, page_url: str):
-        """
-        取得一个可用的 page target 并导航到挑战页，返回 (targetId, created)。
+    # 注入到 Navigator.prototype 而不是 navigator 实例：
+    # 实例上 defineProperty 会让 navigator.hasOwnProperty('webdriver') 变 true，
+    # 这本身就是新的可检测痕迹；改写原型则与原生浏览器表现一致。
+    _STEALTH_SOURCE = """
+(() => {
+  try { delete Object.getPrototypeOf(navigator).webdriver; } catch (e) {}
+  try {
+    Object.defineProperty(Navigator.prototype, 'webdriver', {
+      get: () => undefined, configurable: true, enumerable: false
+    });
+  } catch (e) {}
+})();
+"""
 
-        browserless 与原生 Chrome 在这一点上不同：browserless 连上后通常已经有一个
-        现成的 about:blank page，且部分版本会拒绝/忽略 Target.createTarget。因此先
-        Target.getTargets 复用现有 page，没有再创建；返回值里的 created 决定收尾时
-        要不要 closeTarget（不能关掉别人复用的页面）。
+    def _apply_stealth(self, cdp):
+        """
+        清除 navigator.webdriver 标记。
+
+        服务器上的 browserless 用 --enable-automation 启动浏览器（可在
+        Browser.getBrowserCommandLine 里看到），该参数会把 navigator.webdriver
+        设为 true —— 这是最直白的自动化特征。
+
+        实测结论（本机复现 --enable-automation）：
+          - Emulation.setAutomationOverride(enabled=false) **无效**，webdriver 仍为 true；
+          - Page.addScriptToEvaluateOnNewDocument 注入可清除，但必须改
+            Navigator.prototype，改实例会留下 hasOwnProperty=true 的痕迹。
+
+        脚本在 Page.navigate 之前注册，因此对挑战页的首个脚本即生效。
+        """
+        try:
+            cdp.send("Page.addScriptToEvaluateOnNewDocument",
+                     {"source": self._STEALTH_SOURCE})
+        except CaptchaSolverError as exc:
+            print(f"[警告] 注入 webdriver 清除脚本失败（不影响主流程）: {exc}")
+
+    def _apply_ua_override(self, cdp):
+        """
+        去掉 UA 里的 HeadlessChrome 标记。
+
+        原生 headless 的 UA 形如
+        `Mozilla/5.0 (X11; Linux x86_64) ... HeadlessChrome/159.0.0.0 Safari/537.36`，
+        这个 `HeadlessChrome` 是明确的无头特征。这里用 CDP 的
+        Emulation.setUserAgentOverride 把它替换成同版本的正常 Chrome 标识。
+
+        为什么不用 --user-agent 启动参数：连容器（cdpUrl）时浏览器由 browserless
+        启动，我们无法追加启动参数；Emulation 覆盖则始终可用。
+        已在 _open_page 里于 Page.navigate 之前调用，保证首个请求就带上新 UA。
+        """
+        ua = self.config.user_agent or DEFAULT_UA
+        ua = ua.replace("HeadlessChrome/", "Chrome/")
+        try:
+            cdp.send("Emulation.setUserAgentOverride",
+                     {"userAgent": ua, "acceptLanguage": "zh-CN,zh;q=0.9",
+                      "platform": "Linux x86_64"})
+        except CaptchaSolverError as exc:
+            # 某些精简版 CDP 实现可能不支持该命令，退化为原始 UA 继续跑
+            print(f"[警告] 设置 UA 覆盖失败，沿用浏览器原始 UA: {exc}")
+
+    def _open_page(self, cdp, page_url: str):
+        """
+        新建一个自己的 page target 并导航到挑战页，返回 (targetId, created)。
+
+        顺序很重要：**优先 createTarget，只有创建失败才复用现有 page**。
+
+        反过来（先复用）会造成两个实际问题：
+          1. 会把用户正在看的窗口导航走 —— 在 Xvfb 有头模式下，那就是用户唯一的
+             可见窗口，被改成验证码页面；
+          2. 收尾时若关闭复用的页面，用户可能失去最后一个标签，整个浏览器随之退出。
+
+        兼容性：browserless 的部分版本会忽略/拒绝 createTarget，因此失败时回退到
+        复用现有 page；此时 created=False，收尾不会关闭它。
         """
         target, created = None, False
         try:
-            targets = cdp.send("Target.getTargets", {}, session=False).get("targetInfos", [])
-            pages = [t for t in targets if t.get("type") == "page"]
-            if pages:
-                target = pages[0]["targetId"]
-        except CaptchaSolverError:
-            pages = []
-
-        if not target:
             target = cdp.send("Target.createTarget", {"url": "about:blank"},
                               session=False)["targetId"]
             created = True
+        except (CaptchaSolverError, KeyError):
+            target = None
+
+        if not target:
+            # 回退：复用已有的 page（容器场景常见），收尾不关它
+            try:
+                targets = cdp.send("Target.getTargets", {}, session=False).get("targetInfos", [])
+                pages = [t for t in targets if t.get("type") == "page"]
+                if pages:
+                    target = pages[0]["targetId"]
+            except CaptchaSolverError:
+                pages = []
+        if not target:
+            raise CaptchaSolverError("无法获得可用的 page target（createTarget 与 getTargets 均失败）",
+                                     provider="local", stage="browser")
 
         cdp.session = cdp.send("Target.attachToTarget",
                                {"targetId": target, "flatten": True},
                                session=False)["sessionId"]
-        for domain in ("Page", "Runtime", "Network"):
+        # 只 enable Page 与 Network：
+        #   - Page.enable 是 Page.navigate 的前提；
+        #   - Network.enable 才能收到 /load、/verify 的响应事件；
+        #   - **不发 Runtime.enable**：它会在页面里留下可探测的协议痕迹（极验 V4
+        #     等风控会检查），而 Runtime.evaluate 本身并不需要它（已实测）。
+        for domain in ("Page", "Network"):
             cdp.send(f"{domain}.enable")
+        # 顺序重要：两者都必须在 Page.navigate 之前，才能作用于挑战页的首个请求/脚本
+        self._apply_stealth(cdp)
+        self._apply_ua_override(cdp)
         cdp.send("Page.navigate", {"url": page_url})
         cdp.pump(3.0)
         # 页面 ready 后挂件默认 display:none，必须显式唤出滑块

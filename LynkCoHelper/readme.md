@@ -86,10 +86,9 @@ pip install -r requirements.txt
     "telegramChatId": ""
   },
   "captcha": {
-    "provider": "",
-    "apiKey": "",
-    "websiteUrl": "https://captcha4.geely.com/www/gt4-index.html",
-    "proxy": "",
+    "provider": "local",
+    "cdpUrl": "127.0.0.1:3000",
+    "attempts": 4,
     "maxWaitSeconds": 180
   }
 }
@@ -97,7 +96,25 @@ pip install -r requirements.txt
 
 - `user`：账号相关凭据（token 至少需要一个，见下）。
 - `secrets`：领克 App 的应用级签名密钥（非个人凭证，但代码中不内置，必须自行配置），获取方式：运行 `tools/extract_appsecret_*.py` 自动提取，或抓包分析。每个字段都支持用同名大写环境变量覆盖（如 `LYNKCO_NATIVE_APP_KEY`）；也可用一个整合环境变量 `LYNKCO_APP_SECRETS`（值为与 `secrets` 结构相同的 JSON 字符串）一次性提供全部 4 个字段，适合 CI 只想配置一个 Secret 的场景（优先级：单独字段环境变量 > `LYNKCO_APP_SECRETS` > `env.json`）。均未配置时程序会直接报错退出。
-- `captcha`：分享风控极验 V4 的自动打码配置，`provider` 取 `capsolver` / `twocaptcha` / `local`，`apiKey` 为平台 Key（也可用 `LYNKCO_CAPTCHA_PROVIDER` / `LYNKCO_CAPTCHA_API_KEY` 覆盖）。留空则遇到校验要求时改为提示人工验证，不影响签到与其他任务。`local` 用本机 Chrome 打开白标挑战页解滑块（领克是白标部署，两家第三方服务都加载不到），需要 Chrome 与 `websocket-client`，可用 `LYNKCO_CHROME_BIN` 指定浏览器路径。
+- `captcha`：分享风控极验 V4 的自动打码配置。`provider` 取 `local` / `capsolver` / `twocaptcha`，留空则遇到校验要求时提示人工在 App 内验证，不影响签到与其他任务。各字段含义与部署方式见 `env.json.example` 的 `captcha._说明`。
+
+  领克的极验是白标部署（`captcha4.geely.com`），CapSolver 与 2Captcha 都加载不到这套挑战（实测返回 `-50103 not captcha` / `ERROR_SERVER_EXCEPTION` / `ERROR_CAPTCHA_UNSOLVABLE`），**生产用 `provider=local`**。
+
+  `provider=local` 的两种运行方式由 `cdpUrl` 决定：
+
+  | `cdpUrl` | 行为 | 依赖 |
+  | --- | --- | --- |
+  | 留空 | 自动拉起本机 headless Chrome | 本机 Chrome + `websocket-client` |
+  | 已填（如 `127.0.0.1:3000`） | 连接现成浏览器，不自己拉起 | 仅 `websocket-client` |
+
+  服务器无 Chrome 时用 browserless 容器：
+
+  ```bash
+  docker run -d --name browserless --shm-size=512m -p 127.0.0.1:3000:3000 \
+    -e CONCURRENT=1 -e QUEUED=2 -e TIMEOUT=180000 ghcr.io/browserless/chromium
+  ```
+
+  `TIMEOUT` 是会话总时长（不是页面超时）：单轮打码 6~10s，4 次重试最坏 40~60s，默认 30s 会在重试途中掐断会话，建议 180000。`cdpUrl` 填 `127.0.0.1:3000`（容器返回的 ws 是 `0.0.0.0`，程序会自动改写）；开了 `TOKEN` 写成 `http://127.0.0.1:3000?token=xxx`。
 - `notify`：推送相关配置。支持 `barkKey`、`feiShuWebhook`、`dingTalkWebhook`、`weComWebhook`、`telegramBotToken`、`telegramChatId`，也可使用环境变量 `LYNKCO_BARK_KEY`、`LYNKCO_FEISHU_WEBHOOK`、`LYNKCO_DINGTALK_WEBHOOK`、`LYNKCO_WECOM_WEBHOOK`、`LYNKCO_TELEGRAM_BOT_TOKEN`、`LYNKCO_TELEGRAM_CHAT_ID` 覆盖。未配置的渠道会跳过。
 
 ### 3. 获取 token

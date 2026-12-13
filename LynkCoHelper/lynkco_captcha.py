@@ -217,6 +217,26 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
+def _int_field(section: dict, key: str, default: int, minimum: int = None) -> int:
+    """
+    读取 env.json 里的整数字段，容错处理。
+
+    示例文件沿用了"值即说明"的写法，用户很容易把 attempts 之类的数字字段改成
+    中文说明；这里统一回退默认值而不是抛 ValueError，避免一个注释把整个流程打断。
+    """
+    raw = section.get(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = int(float(raw))
+    except (TypeError, ValueError):
+        print(f"[警告] env.json captcha.{key}={raw!r} 不是数字，回退默认值 {default}")
+        return default
+    if minimum is not None and value < minimum:
+        return minimum
+    return value
+
+
 def _captcha_section() -> dict:
     data = load_env_data().get("captcha") or {}
     return data if isinstance(data, dict) else {}
@@ -251,15 +271,16 @@ def load_captcha_config(provider: str = None) -> CaptchaConfig:
         api_subdomain=(env_value("LYNKCO_CAPTCHA_API_SUBDOMAIN")
                        or str(section.get("apiSubdomain") or "")).strip(),
         max_wait=_int_env("LYNKCO_CAPTCHA_MAX_WAIT",
-                          int(section.get("maxWaitSeconds") or DEFAULT_MAX_WAIT)),
+                          _int_field(section, "maxWaitSeconds", DEFAULT_MAX_WAIT, 10)),
         poll_interval=max(1, _int_env("LYNKCO_CAPTCHA_POLL_INTERVAL",
-                                      int(section.get("pollIntervalSeconds") or DEFAULT_POLL_INTERVAL))),
+                                      _int_field(section, "pollIntervalSeconds",
+                                                 DEFAULT_POLL_INTERVAL, 1))),
         http_timeout=_int_env("LYNKCO_CAPTCHA_TIMEOUT",
-                              int(section.get("timeoutSeconds") or DEFAULT_HTTP_TIMEOUT)),
+                              _int_field(section, "timeoutSeconds", DEFAULT_HTTP_TIMEOUT, 5)),
         chrome_bin=(env_value("LYNKCO_CHROME_BIN")
                     or str(section.get("chromeBin") or "")).strip(),
         attempts=max(2, _int_env("LYNKCO_CAPTCHA_ATTEMPTS",
-                                 int(section.get("attempts") or 4))),
+                                 _int_field(section, "attempts", 4, 2))),
         cdp_url=(env_value("LYNKCO_CDP_URL") or str(section.get("cdpUrl") or "")).strip(),
         user_agent=(env_value("LYNKCO_CHROME_UA")
                     or str(section.get("userAgent") or "")).strip(),

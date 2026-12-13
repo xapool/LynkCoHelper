@@ -129,6 +129,54 @@ class AppcodeSignatureTests(unittest.TestCase):
         self.assertEqual(headers['x-ca-signature'], 'doDflkN6M3P3O8XIse/QGkoMaPW90g/h4V9QLpbxYE0=')
 
 
+class ConfigToleranceTests(unittest.TestCase):
+    """env.json 里的数字字段被写成中文说明时，应回退默认值而不是崩溃。"""
+
+    def _load(self, section):
+        import tempfile
+        path = tempfile.mkstemp(suffix=".json")[1]
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"captcha": section}, fh, ensure_ascii=False)
+        original = common.ENV_FILE
+        common.ENV_FILE = path
+        try:
+            with patch.dict(os.environ, {}, clear=True):
+                return captcha.load_captcha_config()
+        finally:
+            common.ENV_FILE = original
+            os.remove(path)
+
+    def test_description_strings_fall_back_to_defaults(self):
+        config = self._load({"provider": "local", "attempts": "重试次数，默认4",
+                             "maxWaitSeconds": "轮询上限", "pollIntervalSeconds": "间隔",
+                             "timeoutSeconds": "超时"})
+        self.assertEqual(config.attempts, 4)
+        self.assertEqual(config.max_wait, 180)
+        self.assertEqual(config.poll_interval, 3)
+        self.assertEqual(config.http_timeout, 30)
+
+    def test_numeric_strings_are_accepted(self):
+        config = self._load({"provider": "local", "attempts": "6",
+                             "maxWaitSeconds": "120", "pollIntervalSeconds": "2"})
+        self.assertEqual(config.attempts, 6)
+        self.assertEqual(config.max_wait, 120)
+        self.assertEqual(config.poll_interval, 2)
+
+    def test_lower_bounds_are_enforced(self):
+        config = self._load({"provider": "local", "attempts": 0, "maxWaitSeconds": 1})
+        self.assertGreaterEqual(config.attempts, 2)
+        self.assertGreaterEqual(config.max_wait, 10)
+
+    def test_example_file_is_valid_and_loadable(self):
+        """示例文件必须能被真实解析（防止复制后直接崩）。"""
+        example = Path(__file__).resolve().parents[1] / "LynkCoHelper" / "env.json.example"
+        data = json.loads(example.read_text(encoding="utf-8"))
+        self.assertIn("captcha", data)
+        self.assertEqual(data["captcha"]["provider"], "local")
+        self.assertEqual(data["captcha"]["cdpUrl"], "127.0.0.1:3000")
+        self.assertIsInstance(data["captcha"]["attempts"], int)
+
+
 class SolverPayloadTests(unittest.TestCase):
     def _config(self, provider=captcha.PROVIDER_CAPSOLVER, proxy=''):
         return captcha.CaptchaConfig(provider=provider, api_key='KEY-123456', proxy=proxy,

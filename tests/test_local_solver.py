@@ -240,8 +240,8 @@ class LocalProviderWiringTests(unittest.TestCase):
             local.LocalBrowserSolver._join("http://h:3000/base?token=abc", "/json/version"),
             "http://h:3000/base/json/version?token=abc")
 
-    def test_open_page_reuses_existing_target(self):
-        """browserless 预置了 about:blank 页，应复用而不是强建，且收尾不关它。"""
+    def test_open_page_prefers_own_tab(self):
+        """必须优先新建自己的标签，不能把用户正在看的窗口导航走。"""
         solver = local.LocalBrowserSolver(captcha.CaptchaConfig(provider="local"))
         calls = []
 
@@ -249,6 +249,34 @@ class LocalProviderWiringTests(unittest.TestCase):
             session = None
             def send(self, method, params=None, session=True):
                 calls.append(method)
+                if method == "Target.createTarget":
+                    return {"targetId": "MINE"}
+                if method == "Target.getTargets":
+                    return {"targetInfos": [{"type": "page", "targetId": "USER"}]}
+                if method == "Target.attachToTarget":
+                    return {"sessionId": "S1"}
+                return {}
+            def pump(self, s):
+                pass
+
+        target, created = solver._open_page(Cdp(), "https://x/gt4-index.html?data=1")
+        self.assertEqual(target, "MINE")
+        self.assertTrue(created)
+        # 既然能自建，就不该再去 getTargets 碰用户的标签
+        self.assertNotIn("Target.getTargets", calls)
+
+    def test_open_page_falls_back_to_existing_target(self):
+        """createTarget 不被支持时（部分 browserless 版本）回退复用，且不关它。"""
+        solver = local.LocalBrowserSolver(captcha.CaptchaConfig(provider="local"))
+        calls = []
+
+        class Cdp:
+            session = None
+            def send(self, method, params=None, session=True):
+                calls.append(method)
+                if method == "Target.createTarget":
+                    raise captcha.CaptchaSolverError("not supported", provider="local",
+                                                     stage="browser")
                 if method == "Target.getTargets":
                     return {"targetInfos": [{"type": "page", "targetId": "EXIST"}]}
                 if method == "Target.attachToTarget":
@@ -260,7 +288,6 @@ class LocalProviderWiringTests(unittest.TestCase):
         target, created = solver._open_page(Cdp(), "https://x/gt4-index.html?data=1")
         self.assertEqual(target, "EXIST")
         self.assertFalse(created)
-        self.assertNotIn("Target.createTarget", calls)
 
     def test_open_page_creates_when_no_target(self):
         solver = local.LocalBrowserSolver(captcha.CaptchaConfig(provider="local"))
@@ -283,6 +310,119 @@ class LocalProviderWiringTests(unittest.TestCase):
         target, created = solver._open_page(Cdp(), "https://x/p?data=1")
         self.assertEqual(target, "NEW")
         self.assertTrue(created)
+
+    def test_no_runtime_enable_but_page_and_network(self):
+        """不发 Runtime.enable（协议泄漏），但 Page/Network 必须 enable。"""
+        solver = local.LocalBrowserSolver(captcha.CaptchaConfig(provider="local"))
+        calls = []
+
+        class Cdp:
+            session = None
+            def send(self, method, params=None, session=True):
+                calls.append(method)
+                if method == "Target.createTarget":
+                    return {"targetId": "T"}
+                if method == "Target.attachToTarget":
+                    return {"sessionId": "S"}
+                return {}
+            def pump(self, s):
+                pass
+
+        solver._open_page(Cdp(), "https://x/p?data=1")
+        self.assertIn("Page.enable", calls)
+        self.assertIn("Network.enable", calls)
+        self.assertNotIn("Runtime.enable", calls)
+        # UA 覆盖必须发生在导航之前
+        self.assertIn("Emulation.setUserAgentOverride", calls)
+        self.assertLess(calls.index("Emulation.setUserAgentOverride"),
+                        calls.index("Page.navigate"))
+
+    def test_stealth_injected_before_navigate(self):
+        """webdriver 清除脚本必须注册在导航之前，且走 Navigator.prototype。"""
+        solver = local.LocalBrowserSolver(captcha.CaptchaConfig(provider="local"))
+        calls, sources = [], []
+
+        class Cdp:
+            session = None
+            def send(self, method, params=None, session=True):
+                calls.append(method)
+                if method == "Target.getTargets":
+                    return {"targetInfos": [{"type": "page", "targetId": "T"}]}
+                if method == "Target.attachToTarget":
+                    return {"sessionId": "S"}
+                if method == "Page.addScriptToEvaluateOnNewDocument":
+                    sources.append(params["source"])
+                return {}
+            def pump(self, s):
+                pass
+
+        solver._open_page(Cdp(), "https://x/p?data=1")
+        self.assertIn("Page.addScriptToEvaluateOnNewDocument", calls)
+        self.assertLess(calls.index("Page.addScriptToEvaluateOnNewDocument"),
+                        calls.index("Page.navigate"))
+        self.assertEqual(len(sources), 1)
+        src = sources[0]
+        # 必须改原型而非实例，否则 hasOwnProperty 会变成新痕迹
+        self.assertIn("Navigator.prototype", src)
+        self.assertNotIn("Object.defineProperty(navigator,", src)
+
+    def test_stealth_failure_is_not_fatal(self):
+        solver = local.LocalBrowserSolver(captcha.CaptchaConfig(provider="local"))
+
+        class Cdp:
+            def send(self, method, params=None, session=True):
+                raise captcha.CaptchaSolverError("unsupported", provider="local",
+                                                 stage="browser")
+
+        solver._apply_stealth(Cdp())   # 不应抛出
+
+    def test_ua_override_strips_headless_marker(self):
+        """UA 覆盖要把 HeadlessChrome 换成 Chrome，且保持默认 Android UA。"""
+        solver = local.LocalBrowserSolver(captcha.CaptchaConfig(provider="local"))
+        sent = {}
+
+        class Cdp:
+            def send(self, method, params=None, session=True):
+                if method == "Emulation.setUserAgentOverride":
+                    sent.update(params)
+                return {}
+            def pump(self, s):
+                pass
+
+        solver._apply_ua_override(Cdp())
+        self.assertNotIn("HeadlessChrome", sent["userAgent"])
+        self.assertIn("Chrome/", sent["userAgent"])
+        self.assertIn("Android", sent["userAgent"])
+        self.assertEqual(sent["acceptLanguage"], "zh-CN,zh;q=0.9")
+
+    def test_ua_override_handles_headlesschrome_input(self):
+        """即便用户显式配了含 HeadlessChrome 的 UA，也要被替换掉。"""
+        solver = local.LocalBrowserSolver(captcha.CaptchaConfig(
+            provider="local",
+            user_agent="Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/159.0.0.0 Safari/537.36"))
+        sent = {}
+
+        class Cdp:
+            def send(self, method, params=None, session=True):
+                if method == "Emulation.setUserAgentOverride":
+                    sent.update(params)
+                return {}
+
+        solver._apply_ua_override(Cdp())
+        self.assertEqual(
+            sent["userAgent"],
+            "Mozilla/5.0 (X11; Linux x86_64) Chrome/159.0.0.0 Safari/537.36")
+
+    def test_ua_override_failure_is_not_fatal(self):
+        """CDP 不支持该命令时只警告，不中断打码。"""
+        solver = local.LocalBrowserSolver(captcha.CaptchaConfig(provider="local"))
+
+        class Cdp:
+            def send(self, method, params=None, session=True):
+                raise captcha.CaptchaSolverError("unsupported", provider="local",
+                                                 stage="browser")
+
+        solver._apply_ua_override(Cdp())   # 不应抛出
 
     def test_ws_endpoint_passthrough(self):
         """直接给 ws:// 时原样使用，不再探测 /json/version。"""
