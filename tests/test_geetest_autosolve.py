@@ -543,9 +543,17 @@ class GeetestClientTests(unittest.TestCase):
                          'captcha4.geely.com')
 
     def test_solve_without_solver_reports_not_configured(self):
+        """未配置 provider 时应明确报 solver_not_configured。
+
+        显式传一个空 provider 的配置，避免被本机 env.json / 环境变量里的真实
+        provider=local 影响（否则 make_solver 会返回真 solver）。
+        """
         client = geetest.GeetestV4Client(TOKEN, tenant_id='1', session=FakeSession())
-        with self.assertRaises(geetest.GeetestValidationError) as caught:
-            client.solve('42', captcha_id='CAPTCHA-ID', api_server='')
+        blank = captcha.CaptchaConfig()
+        with patch.object(geetest, 'load_captcha_config', return_value=blank), \
+                patch.object(geetest, 'make_solver', return_value=None):
+            with self.assertRaises(geetest.GeetestValidationError) as caught:
+                client.solve('42', captcha_id='CAPTCHA-ID', api_server='')
         self.assertEqual(caught.exception.code, 'solver_not_configured')
         self.assertEqual(caught.exception.stage, 'solve')
 
@@ -564,7 +572,8 @@ class ShareAutoValidateTests(unittest.TestCase):
         with patch.object(client, 'get_share_code', side_effect=codes), \
                 patch.object(client, '_auto_validate',
                              return_value={'ok': True, 'reason': 'solved',
-                                           'provider': 'capsolver', 'attempts': 1}), \
+                                           'provider': 'capsolver', 'attempts': 1,
+                                           'certifyId': 'CERT-123'}), \
                 patch.object(client, 'share_reporting',
                              return_value={'code': 'success'}) as reporting:
             result = client.do_share(article_id='123')
@@ -584,7 +593,8 @@ class ShareAutoValidateTests(unittest.TestCase):
                    'data': {'combineType': 'AND', 'productCodes': ['geetestimg']}}
         with patch.object(client, 'get_share_code', return_value=payload), \
                 patch.object(client, '_auto_validate',
-                             return_value={'ok': True, 'reason': 'solved', 'attempts': 1}), \
+                             return_value={'ok': True, 'reason': 'solved', 'attempts': 1,
+                                           'certifyId': 'CERT-123'}), \
                 patch.object(client, 'share_reporting') as reporting:
             result = client.do_share(article_id='123')
         self.assertFalse(result['ok'])
@@ -593,6 +603,94 @@ class ShareAutoValidateTests(unittest.TestCase):
         self.assertEqual(len(result['detail']['rounds']), 2)
         self.assertIn('仍要求再次校验', result['detail']['message'])
         self.assertEqual(result['detail']['validation']['reason'], 'still_required')
+        reporting.assert_not_called()
+
+    def test_second_round_carries_certifyid_and_risk_validate_info(self):
+        """回归：validate 通过后重取码必须带 certifyid 且换用 risk_validate_info。
+
+        2026-12-14 线上故障就是漏了这一步：只做 validate 而不带 certifyId 重取码，
+        服务端仍返回 share.need.validate.check，最终报"已通过校验但取码仍要求再次校验"。
+        """
+        client = self._client()
+        sent = []
+
+        def fake_get_share_code(**kwargs):
+            sent.append(kwargs)
+            if len(sent) == 1:
+                return {'code': share.SHARE_VALIDATE_CHECK_CODE,
+                        'data': {'combineType': 'AND', 'productCodes': ['geetestimg']}}
+            return {'code': 'success', 'data': 'S' * 128}
+
+        with patch.object(client, 'get_share_code', side_effect=fake_get_share_code), \
+                patch.object(client, '_auto_validate',
+                             return_value={'ok': True, 'reason': 'solved',
+                                           'certifyId': 'CERT-XYZ'}), \
+                patch.object(client, 'share_reporting', return_value={'code': 'success'}):
+            result = client.do_share(article_id='123')
+
+        self.assertTrue(result['ok'])
+        self.assertEqual(len(sent), 2)
+        self.assertIsNone(sent[0]['certify_id'])
+        self.assertEqual(sent[1]['certify_id'], 'CERT-XYZ')
+        # 两轮必须用同一个 openTimeStamp
+        self.assertEqual(sent[0]['open_time_stamp'], sent[1]['open_time_stamp'])
+
+    def test_get_share_code_switches_headers_after_validation(self):
+        """带 certify_id 时用 risk_validate_info + certifyid + 空 challenge。"""
+        client = self._client()
+        captured = {}
+
+        class Resp:
+            status_code = 200
+            text = '{"code":"success","data":"S"}'
+            def json(self):
+                return {'code': 'success', 'data': 'S'}
+
+        def fake_native(method, path, extra_headers=None, **kwargs):
+            captured.update(extra_headers or {})
+            return Resp()
+
+        with patch.object(client, '_native_request', fake_native):
+            client.get_share_code(article_id='1', certify_id='CERT-1',
+                                  open_time_stamp='2026-12-14 10:00:00')
+        self.assertEqual(captured['certifyid'], 'CERT-1')
+        self.assertIn('risk_validate_info', captured)
+        self.assertNotIn('risk_request_info', captured)
+        self.assertEqual(captured['challenge'], '')
+        self.assertIn('2026-12-14 10:00:00', captured['risk_validate_info'])
+
+    def test_get_share_code_without_certify_uses_request_info(self):
+        client = self._client()
+        captured = {}
+
+        class Resp:
+            status_code = 200
+            text = '{"code":"success","data":"S"}'
+            def json(self):
+                return {'code': 'success', 'data': 'S'}
+
+        def fake_native(method, path, extra_headers=None, **kwargs):
+            captured.update(extra_headers or {})
+            return Resp()
+
+        with patch.object(client, '_native_request', fake_native):
+            client.get_share_code(article_id='1')
+        self.assertIn('risk_request_info', captured)
+        self.assertNotIn('certifyid', captured)
+        self.assertNotIn('risk_validate_info', captured)
+
+    def test_missing_certify_id_stops_instead_of_retrying(self):
+        """validate 说 ok 但没给 certifyId 时，不能盲目重取码。"""
+        client = self._client()
+        with patch.object(client, 'get_share_code', return_value={
+                'code': share.SHARE_VALIDATE_CHECK_CODE,
+                'data': {'combineType': 'AND'}}), \
+                patch.object(client, '_auto_validate',
+                             return_value={'ok': True, 'reason': 'solved'}), \
+                patch.object(client, 'share_reporting') as reporting:
+            result = client.do_share(article_id='123')
+        self.assertFalse(result['ok'])
+        self.assertIn('certifyId', result['detail']['message'])
         reporting.assert_not_called()
 
     def test_without_solver_pauses_before_reporting(self):

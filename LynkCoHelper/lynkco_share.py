@@ -238,7 +238,8 @@ class LynkCoShareClient:
         print(f"[警告] get_latest_article: 翻完 {EXPLORE_SQUARE_PAGE_COUNT} 页仍未找到文章，将回退到 DEFAULT_SHARE_ARTICLE_ID")
         return {}
 
-    def get_share_code(self, article_id: str = None, account_id: str = None) -> dict:
+    def get_share_code(self, article_id: str = None, account_id: str = None,
+                       certify_id: str = None, open_time_stamp: str = None) -> dict:
         """
         获取本次分享专属的一次性 shareCode（GET /app/v1/task/getShareCode，走原生
         AppKey 签名）。请求头 risk_request_info 里携带了被分享文章的 id，之后必须原样
@@ -248,29 +249,40 @@ class LynkCoShareClient:
         风控要求人机校验时返回 `{"code":"share.need.validate.check","data":{...}}`，
         这里的 data 是校验配置对象（combineType/productCodes），不是分享码。
 
+        **通过极验后必须带上 certifyId**：抓包（流 266 vs 295）显示，校验成功后 App 把
+        取码请求的头从 `risk_request_info` 换成了 `risk_validate_info`（内容不变），并
+        新增 `certifyid: <lotNumber>` 与空的 `challenge`。只做 validate 而不带 certifyId
+        重取码，服务端仍会认为本次请求未经校验，继续返回 share.need.validate.check。
+
         参数:
             article_id: 被分享文章/内容的 id，不传则用 DEFAULT_SHARE_ARTICLE_ID 兜底（推荐
                 通过 do_share() 调用，会自动取最新文章）。
             account_id: 当前账号 accountId，用于填充 gl_user_id 风控头，不传则留空。
+            certify_id: 极验校验通过后 validate 返回的 certifyId（= lotNumber）。
+            open_time_stamp: 首次取码时用的时间戳；校验后重取码要沿用同一个，
+                否则风控信息与挑战不对应。不传则用当前时间。
         """
         article_id = article_id or DEFAULT_SHARE_ARTICLE_ID
         share_content_url = article_share_url(article_id)
-        risk_request_info = json.dumps(
-            {
-                "openTimeStamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "shareContentType": 1,
-                "shareContentURL": share_content_url,
-            },
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        risk_payload = {
+            "openTimeStamp": open_time_stamp or time.strftime("%Y-%m-%d %H:%M:%S"),
+            "shareContentType": 1,
+            "shareContentURL": share_content_url,
+        }
+        risk_info = json.dumps(risk_payload, ensure_ascii=False, separators=(",", ":"))
         sweet_security_info = build_ios_security_info()
         extra_headers = {
             "risk_type": "1",
-            "risk_request_info": risk_request_info,
             "sweet_security_info": sweet_security_info,
-            "os": "13",
+            "os": "16",
         }
+        if certify_id:
+            # 校验通过后的第二次取码：换头名 + 带 certifyid
+            extra_headers["risk_validate_info"] = risk_info
+            extra_headers["certifyid"] = str(certify_id)
+            extra_headers["challenge"] = ""
+        else:
+            extra_headers["risk_request_info"] = risk_info
         if account_id:
             extra_headers["gl_user_id"] = str(account_id)
         resp = self._native_request("GET", EP_GET_SHARE_CODE, extra_headers=extra_headers)
@@ -332,9 +344,14 @@ class LynkCoShareClient:
         article_id = article_id or DEFAULT_SHARE_ARTICLE_ID
         rounds = []
         validation = None
+        # 校验通过后重取码必须沿用首次的时间戳，否则风控信息与挑战不对应
+        open_time_stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        certify_id = None
 
         for round_no in range(1, GET_SHARE_CODE_MAX_ROUNDS + 1):
-            payload = self.get_share_code(article_id=article_id, account_id=account_id)
+            payload = self.get_share_code(article_id=article_id, account_id=account_id,
+                                          certify_id=certify_id,
+                                          open_time_stamp=open_time_stamp)
             code = "" if payload.get("code") is None else str(payload.get("code"))
             data = payload.get("data")
             rounds.append({"round": round_no, "code": code, "data": _describe(data)})
@@ -367,6 +384,16 @@ class LynkCoShareClient:
                     }
                 if account_id is None:
                     account_id = self._context.get("accountId")
+                # 关键：把 validate 拿到的 certifyId 带到下一次取码，否则服务端仍判未校验
+                certify_id = validation.get("certifyId") or None
+                if not certify_id:
+                    return {
+                        "ok": False, "stage": "validate", "code": code,
+                        "needManualValidation": True, "rounds": rounds,
+                        "validation": validation,
+                        "message": "极验校验未返回 certifyId，无法带凭据重取码",
+                    }
+                print(f"[信息] 校验通过，带 certifyId={certify_id} 重取分享码")
                 continue
 
             # 其他业务失败：记录业务码与 data 类型，不把对象当分享码使用
