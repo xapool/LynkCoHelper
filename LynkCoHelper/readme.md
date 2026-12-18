@@ -223,6 +223,39 @@ python3 geely_gric.py hb            # 验证 GRIC 请求；需要有效凭据和
 3. 可在 `Actions` 页面手动触发一次 workflow 验证。
 4. 仅配置 `LYNKCO_TOKEN` 时，token 失效后需要手动更新；配置 `refreshToken` 后可自动续期，仅需在其过期（约 30 天）时才需人工干预。
 
+## token 失效提醒
+
+`refreshToken` 约 30 天过期，过期后脚本无法自动续期，最容易出现「任务照跑但什么都签不上」的静默失败。
+因此当 `refreshToken` 不可用或已过期时，脚本会**主动推送一条 token 状态提醒**到已配置的通知渠道：
+
+```
+### ⚠️ refreshToken 已过期或无效
+- refreshToken：已配置（`…2e92`）
+- 当前 token：已配置（`…fccd`），已过期 704 分钟
+- token 过期时间：2026-12-17 23:57:02
+- 影响：**今日签到与分享未执行**
+
+**处理方式**：重新抓包获取 refreshToken，更新 env.json 的 `user.refreshToken` 或仓库 Secrets `LYNKCO_REFRESH_TOKEN`。
+
+接口返回：`user_refresh_invalid_expired`
+```
+
+触发场景：
+
+| 场景 | 标题 |
+| --- | --- |
+| 接口返回 `user_refresh_invalid_expired` | 领克App · refreshToken 已过期 |
+| 网络/签名等其它续期失败 | 领克App · refreshToken 续期失败 |
+| 有 refreshToken 但缺 deviceId，无法续期 | 领克App · 缺少 deviceId 无法续期 |
+| 既无有效 token 也无 refreshToken | 领克App · 无可用 token |
+
+说明：
+
+- 同一次运行内同一原因只推一次，不会重复轰炸；
+- 推送本身失败不影响签到/分享结果，只打一行警告；
+- refreshToken 配置完好、token 有效时不会推送；
+- `user.token` / `user.tokenExpireAt` 只显示末 4 位与剩余时长，不会把完整凭证打进推送。
+
 ## 已知限制
 
 - 登录环节（滑块验证码、可能的短信验证）无法完全自动化。

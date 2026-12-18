@@ -9,6 +9,7 @@ lynkco_daily_tasks.py 按需调用）：
 配置方式：环境变量 LYNKCO_BARK_KEY，或 env.json 的 notify.barkKey 字段
 （Bark App「我的」页面可查看），未配置时跳过推送并打印提示，不抛异常。
 """
+import time
 from urllib.parse import quote
 
 import requests
@@ -333,6 +334,162 @@ def send_telegram_notification(title: str, markdown_body: str, bot_token: str = 
                 raise RuntimeError(f"Telegram 推送失败（HTTP {response.status_code}，已发送 {sent} 段）：{detail}")
             sent += 1
     return {"ok": True, "message_count": sent}
+
+
+# ------------------------- token 状态提醒 -------------------------
+#
+# refreshToken 约 30 天有效，过期后脚本无法自动续期，只能人工重新抓包。
+# 这正是最容易"静默失败"的场景：任务照跑但什么都签不上，或者直接抛异常退出，
+# 用户要等到想起来看日志才知道。因此这里单独做一条状态推送。
+
+# 同一次进程内同样的原因只推一次，避免 401 重试等场景重复轰炸。
+_ALERTED_REASONS = set()
+
+TOKEN_ALERT_TITLES = {
+    "refresh_expired": "领克App · refreshToken 已过期",
+    "refresh_failed": "领克App · refreshToken 续期失败",
+    "missing_device_id": "领克App · 缺少 deviceId 无法续期",
+    "no_credential": "领克App · 无可用 token",
+}
+
+_TOKEN_ALERT_REASONS = {
+    "refresh_expired": "refreshToken 已过期或无效",
+    "refresh_failed": "refreshToken 续期失败",
+    "missing_device_id": "refreshToken 无法使用（缺少 deviceId）",
+    "no_credential": "没有可用的 token 或 refreshToken",
+}
+
+
+def _format_timestamp_ms(value) -> str:
+    """把毫秒时间戳格式化为本地时间；值缺失或非法时返回「未记录」。"""
+    if value in (None, ""):
+        return "未记录"
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(value) / 1000))
+    except (TypeError, ValueError, OSError):
+        return "未记录"
+
+
+def _describe_remain(remain_sec) -> str:
+    """把剩余有效秒数翻成人话。"""
+    if remain_sec is None:
+        return ""
+    if remain_sec <= 0:
+        return f"已过期 {-int(remain_sec // 60)} 分钟"
+    if remain_sec < 3600:
+        return f"仍有效（约剩 {int(remain_sec // 60)} 分钟）"
+    return f"仍有效（约剩 {remain_sec / 3600:.1f} 小时）"
+
+
+def collect_token_state(refresh_token: str = None) -> dict:
+    """读取当前 token / refreshToken 配置现状，供提醒文案使用。
+
+    refresh_token 传入时以调用方实际使用的值为准（例如 GUI 路径传入的那一条）。
+    """
+    user_data = load_env_data().get("user", {}) or {}
+    token = env_value("LYNKCO_TOKEN") or str(user_data.get("token") or "")
+    refresh_token = (refresh_token if refresh_token is not None
+                     else env_value("LYNKCO_REFRESH_TOKEN") or str(user_data.get("refreshToken") or ""))
+    expire_at = user_data.get("tokenExpireAt")
+    remain_sec = None
+    if expire_at not in (None, ""):
+        try:
+            remain_sec = (float(expire_at) - time.time() * 1000) / 1000
+        except (TypeError, ValueError):
+            remain_sec = None
+    return {
+        "token": token.strip(),
+        "refreshToken": refresh_token.strip(),
+        "expireAt": expire_at,
+        "remainSec": remain_sec,
+    }
+
+
+def _short_detail(detail: str, limit: int = 160) -> str:
+    """把冗长的异常串压成一行：能识别出错误码就只留错误码。"""
+    if not detail:
+        return ""
+    for code in ("user_refresh_invalid_expired", "user-login-invalid-expired",
+                 "uaa.oauthAccessToken.not.exist"):
+        if code in detail:
+            return code
+    text = " ".join(str(detail).split())
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _mask_tail(value: str) -> str:
+    """只暴露末 4 位，便于核对是哪一条凭证，又不至于把整串打到推送里。"""
+    if not value:
+        return ""
+    return "…" + value[-4:] if len(value) > 4 else value
+
+
+def build_token_alert_report(reason: str, *, detail: str = "", state: dict = None,
+                             refresh_token: str = None) -> str:
+    """组装 token 状态提醒的 Markdown 正文。"""
+    state = state if state is not None else collect_token_state(refresh_token)
+    reason_text = _TOKEN_ALERT_REASONS.get(reason, "token 状态异常")
+
+    lines = [f"### ⚠️ {reason_text}"]
+
+    if state.get("refreshToken"):
+        lines.append(f"- refreshToken：已配置（`{_mask_tail(state['refreshToken'])}`）")
+    else:
+        lines.append("- refreshToken：**未配置**")
+
+    token = state.get("token") or ""
+    remain = state.get("remainSec")
+    if token:
+        remain_text = _describe_remain(remain)
+        suffix = f"，{remain_text}" if remain_text else ""
+        lines.append(f"- 当前 token：已配置（`{_mask_tail(token)}`）{suffix}")
+    else:
+        lines.append("- 当前 token：**未配置**")
+
+    lines.append(f"- token 过期时间：{_format_timestamp_ms(state.get('expireAt'))}")
+
+    if reason == "no_credential":
+        lines.append("- 影响：**今日签到与分享未执行**")
+    elif token and (remain is None or remain > 0):
+        lines.append("- 影响：本次退回使用现有 token，下次到期后将无法签到")
+    else:
+        lines.append("- 影响：**今日签到与分享未执行**")
+
+    lines.append("")
+    lines.append("**处理方式**：重新抓包获取 refreshToken，更新 env.json 的 "
+                 "`user.refreshToken` 或仓库 Secrets `LYNKCO_REFRESH_TOKEN`。")
+    short = _short_detail(detail)
+    if short:
+        lines.append(f"\n接口返回：`{short}`")
+    return "\n".join(lines)
+
+
+def notify_token_status(reason: str, *, detail: str = "", state: dict = None,
+                        refresh_token: str = None, force: bool = False) -> dict:
+    """推送一条 token 状态提醒；同进程内同一原因只推一次，失败不影响主流程。"""
+    if not force and reason in _ALERTED_REASONS:
+        return {"skipped": True, "reason": "already-notified"}
+    try:
+        markdown_body = build_token_alert_report(reason, detail=detail, state=state,
+                                                 refresh_token=refresh_token)
+        title = TOKEN_ALERT_TITLES.get(reason, "领克App · Token 状态提醒")
+        print(f"[警告] {_TOKEN_ALERT_REASONS.get(reason, reason)}，已推送 token 状态提醒。")
+        result = send_notifications(
+            title=title,
+            markdown_body=markdown_body,
+            group="LynkCo签到",
+            icon=env_value("LYNKCO_BARK_ICON") or None,
+        )
+        _ALERTED_REASONS.add(reason)
+        return result
+    except Exception as exc:              # 推送本身失败绝不影响签到/分享结果
+        print(f"[警告] token 状态提醒推送失败: {exc}")
+        return {"skipped": True, "error": str(exc)}
+
+
+def reset_token_alert_state() -> None:
+    """清空已推送记录（测试用）。"""
+    _ALERTED_REASONS.clear()
 
 
 def send_notifications(title: str, markdown_body: str, *, group: str = "LynkCo签到",

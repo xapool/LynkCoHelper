@@ -20,6 +20,7 @@ import uuid
 import requests
 
 import lynkco_common
+import lynkco_notify
 from lynkco_common import (
     APP_VERSION,
     DEFAULT_TIMEOUT,
@@ -372,6 +373,14 @@ def _cached_token_valid(user_data: dict) -> str:
     return ""
 
 
+def _classify_refresh_error(error: Exception) -> str:
+    """把续期异常归类，供 token 状态推送选择文案。"""
+    text = str(error)
+    if "user_refresh_invalid_expired" in text or "refresh_invalid" in text:
+        return "refresh_expired"
+    return "refresh_failed"
+
+
 def load_token() -> str:
     """
     token 获取优先级：
@@ -391,6 +400,9 @@ def load_token() -> str:
     refresh_token_value = env_value("LYNKCO_REFRESH_TOKEN") or user_data.get("refreshToken")
     device_id = env_value("LYNKCO_DEVICE_ID") or user_data.get("deviceId")
 
+    # refreshToken 不可用/过期时需要主动推送告知，否则只会静默退化到静态 token
+    problem = None
+
     if refresh_token_value and device_id:
         try:
             refreshed = refresh_token(refresh_token_value.strip(), device_id.strip())
@@ -399,15 +411,27 @@ def load_token() -> str:
             return refreshed["token"]
         except Exception as e:
             print(f"[警告] refreshToken 自动续期失败: {e}，将退回使用静态 token。")
+            problem = (_classify_refresh_error(e), str(e))
+    elif refresh_token_value and not device_id:
+        print("[警告] 检测到 refreshToken 但缺少 deviceId，无法自动续期。")
+        problem = ("missing_device_id", "refreshToken 已配置，但未配置 deviceId")
 
     env_token = env_value("LYNKCO_TOKEN")
     if env_token:
+        if problem:
+            lynkco_notify.notify_token_status(problem[0], detail=problem[1])
         return env_token.strip()
 
     token = user_data.get("token")
     if token:
+        if problem:
+            lynkco_notify.notify_token_status(problem[0], detail=problem[1])
         return token.strip()
 
+    lynkco_notify.notify_token_status(
+        problem[0] if problem else "no_credential",
+        detail=problem[1] if problem else "",
+    )
     raise RuntimeError(
         "未找到有效的 token。请设置环境变量 LYNKCO_TOKEN，或在 env.json 的 "
         "user.token 中添加（参考 readme.md / env.json.example）。"
