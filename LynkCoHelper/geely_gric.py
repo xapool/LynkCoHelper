@@ -80,6 +80,10 @@ BASE_URL_API = "https://gric-api.geely.com"
 LYNKCO_ACCESS_CODE_URL = "https://app-services.lynkco.com.cn/auth/oauth2/access-code"
 LYNKCO_ACCESS_CODE_PATH = "/auth/oauth2/access-code"
 GRIC_GET_TOKEN_PATH = "/ms-midground-user/api/v1.0/user/auth/get/token"
+# 车辆状态：App 请求固定带 query `latest=&target=new`，整条 query 原样进 STS，
+# 省略任一参数签名就对不上（不是可选装饰）
+VEHICLE_STATUS_PATH = "/ms-vehicle-status/api/v2.0/vehicle/status/latest"
+VEHICLE_STATUS_QUERY = "latest=&target=new"
 ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "geely_env.json")
 
 DEFAULT_TIMEOUT = int(env_value("GEELY_TIMEOUT", "30"))
@@ -280,9 +284,18 @@ class GrwbClient:
         """车辆详情 GET /ms-vehicle-account/api/v1.0/vehicle-detail?os=1。"""
         return self.request("GET", "/ms-vehicle-account/api/v1.0/vehicle-detail", query="os=1")
 
+    def vehicle_status(self, query: str = VEHICLE_STATUS_QUERY) -> dict:
+        """车辆状态 GET /ms-vehicle-status/api/v2.0/vehicle/status/latest?latest=&target=new。
+
+        默认 query 与 App 抓包逐字节一致：latest 取空值时也要保留 `latest=` 这个
+        空参数，因为它作为独立一行参与 HMAC，删掉即签名不匹配（HTTP 401）。
+        返回 {"status": HTTP 码, "data": 响应 JSON}。
+        """
+        return self.request("GET", VEHICLE_STATUS_PATH, query=query)
+
     def vehicle_status_latest(self) -> dict:
-        """车辆状态 GET /ms-vehicle-status/api/v2.0/vehicle/status/latest。"""
-        return self.request("GET", "/ms-vehicle-status/api/v2.0/vehicle/status/latest")
+        """vehicle_status 的旧名，默认参数就是抓包口径。"""
+        return self.vehicle_status()
 
     def favorite_vehicles(self) -> dict:
         """收藏车辆 GET /ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles（gric-api 网关）。
@@ -495,6 +508,162 @@ def bootstrap_vehicle(write: bool = True) -> dict:
             "seriesCode": series_code, "plateNo": car.get("plateNo")}
 
 
+# ------------------------------------- 车辆状态渲染（status 子命令） ----
+
+WHEELS = (("Driver", "左前"), ("Passenger", "右前"),
+          ("DriverRear", "左后"), ("PassengerRear", "右后"))
+
+
+def _num(value):
+    """转 float；转不动返回 None（用来区分「字段缺失」与「值就是 0」）。"""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _fmt(value, unit="", nd=1):
+    """带单位格式化：整数不带小数点，浮点去掉尾随 0；缺值返回 None。"""
+    n = _num(value)
+    if n is None:
+        return None
+    text = f"{n:.0f}" if nd == 0 else f"{n:.{nd}f}".rstrip("0").rstrip(".")
+    return f"{text} {unit}".strip()
+
+
+def _ms_time(value):
+    """毫秒时间戳 -> 本地时间文本；缺值/异常返回「未知」。"""
+    n = _num(value)
+    if not n:
+        return "未知"
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(n / 1000))
+    except (ValueError, OSError, OverflowError):
+        return "未知"
+
+
+def _row(label, value):
+    return f"  {label}: {value}" if value not in (None, "") else None
+
+
+def _block(title, rows):
+    rows = [r for r in rows if r]
+    return [f"【{title}】", *rows] if rows else []
+
+
+def _codes(section, keys, sep=" / "):
+    """按顺序取状态码；全缺返回 None（该车型没有这组字段）。"""
+    if not isinstance(section, dict):
+        return None
+    values = [str(section.get(k, "-")) for k in keys]
+    return sep.join(values) if any(v != "-" for v in values) else None
+
+
+def format_vehicle_status(data) -> str:
+    """把 status/latest 的 data 段渲染成可读文本。
+
+    带物理单位的量（km/h、L、%、kPa、V、°C）直接换算并标注单位，这部分是
+    可核对的。doorLockStatus / sunroofOpenStatus / powerMode / fuelLevelPct
+    这类状态码，服务端没有公开语义，手头也没有同一辆车不同状态下的成对样本
+    可对照（社区口径说的是锁止/天窗开合/点火档位，属于推测），所以按原码
+    输出，不写死映射——写错比不写更误导。要精确语义用 `status --json`。
+    """
+    if not isinstance(data, dict) or not data:
+        return "（响应中没有 data 段）"
+
+    basic = data.get("basic") or {}
+    ev = data.get("electricVehicleStatus") or {}
+    run = data.get("runningStatus") or {}
+    drv = data.get("drivingBehaviourStatus") or {}
+    safety = data.get("drivingSafetyStatus") or {}
+    climate = data.get("climateStatus") or {}
+    maint = data.get("additionalMaintenanceStatus") or {}
+    tem = data.get("temStatus") or {}
+    poll = data.get("pollutionStatus") or {}
+
+    pos = basic.get("position") or {}
+    lat, lon = _num(pos.get("latitude")), _num(pos.get("longitude"))
+    location = f"{lat:.3f}, {lon:.3f}" if lat is not None and lon is not None else None
+
+    tyres = []
+    for key, label in WHEELS:
+        pressure = _fmt(maint.get(f"tyreStatus{key}"), "kPa")
+        temp = _fmt(maint.get(f"tyreTemp{key}"), "°C")
+        if pressure or temp:
+            tyres.append(_row(label, f"{pressure or '?'} / {temp or '?'}"))
+
+    out = [f"车辆状态（数据时间 {_ms_time(data.get('updateTime'))}）"]
+
+    out += _block("概览", [
+        _row("车速", _fmt(basic.get("speed"), "km/h")),
+        _row("续航", _fmt(basic.get("distanceToEmpty"), "km")),
+        _row("总里程", _fmt(maint.get("odometer"), "km", nd=3)),
+        _row("12V 电压", _fmt(maint.get("voltage"), "V", nd=3)),
+        _row("位置", location),
+        _row("挡位码", drv.get("gearAutoStatus")),
+        _row("电源模式码", tem.get("powerMode")),
+        _row("发动机状态码", basic.get("engineStatus")),
+        _row("上次停车", _ms_time(basic.get("parkTime"))),
+    ])
+
+    out += _block("电量 / 油耗", [
+        _row("剩余电量", _fmt(ev.get("chargeLevel"), "%")),
+        _row("百公里电耗", _fmt(ev.get("averPowerConsumption"), "kWh/100km")),
+        _row("油量", _fmt(run.get("fuelLevel"), "L")),
+        _row("油量占比", _fmt(run.get("fuelLevelPct"), "%")),
+        _row("百公里油耗", _fmt(run.get("aveFuelConsumption"), "L/100km")),
+        _row("小计里程 A", _fmt(run.get("tripMeter1"), "km")),
+        _row("小计里程 B", _fmt(run.get("tripMeter2"), "km")),
+        _row("平均车速", _fmt(run.get("avgSpeed"), "km/h")),
+        _row("冷却液温度", _fmt(run.get("engineCoolantTemperature"), "°C")),
+    ])
+
+    out += _block("门窗 / 锁止（状态码原样）", [
+        _row("车门开启 左前/右前/左后/右后",
+             _codes(safety, ("doorOpenStatusDriver", "doorOpenStatusPassenger",
+                             "doorOpenStatusDriverRear", "doorOpenStatusPassengerRear"))),
+        _row("车门锁止 左前/右前/左后/右后",
+             _codes(safety, ("doorLockStatusDriver", "doorLockStatusPassenger",
+                             "doorLockStatusDriverRear", "doorLockStatusPassengerRear"))),
+        _row("中控锁码", safety.get("centralLockingStatus")),
+        _row("后备厢 开启/锁止",
+             _codes(safety, ("trunkOpenStatus", "trunkLockStatus"))),
+        _row("机舱盖码", safety.get("engineHoodOpenStatus")),
+        _row("油箱盖码", safety.get("tankFlapStatus")),
+        _row("电子手刹码", safety.get("electricParkBrakeStatus")),
+    ])
+
+    out += _block("空调 / 车窗", [
+        _row("车内温度", _fmt(climate.get("interiorTemp"), "°C")),
+        _row("天窗 状态/位置",
+             _codes(climate, ("sunroofOpenStatus", "sunroofPos"))),
+        _row("车窗位置 左前/右前/左后/右后",
+             _codes(climate, ("winPosDriver", "winPosPassenger",
+                              "winPosDriverRear", "winPosPassengerRear"))),
+        _row("座椅加热 左前/右前/左后/右后",
+             _codes(climate, ("drvHeatLv", "passHeatLv", "rlHeatLv", "rrHeatLv"))),
+        _row("除霜", climate.get("defrost")),
+        _row("鼓风机", climate.get("airBlowerActive")),
+        _row("远程空调", climate.get("preClimateActive")),
+        _row("车内 PM2.5", poll.get("interiorPM25Level")),
+    ])
+
+    out += _block("胎压 / 胎温（kPa / °C）", tyres)
+
+    out += _block("保养 / 油液", [
+        _row("距保养", f"{maint.get('daysToService')} 天 / {maint.get('distanceToService')} km"
+             if maint.get("daysToService") is not None else None),
+        _row("玻璃水码", maint.get("washerFluidLevelStatus")),
+        _row("刹车油码", maint.get("brakeFluidLevelStatus")),
+        _row("机油液位码", run.get("engineOilLevelStatus")),
+        _row("冷却液液位码", run.get("engineCoolantLevelStatus")),
+        _row("交流/直流充电口码",
+             _codes(ev, ("chargeLidAcStatus", "chargeLidDcAcStatus"))),
+    ])
+
+    return "\n".join(out)
+
+
 def _safe_json(resp) -> object:
     try:
         return resp.json()
@@ -531,11 +700,23 @@ if __name__ == "__main__":
         actions = {
             "hb": client.heartbeat,
             "detail": client.vehicle_detail,
-            "status": client.vehicle_status_latest,
+            "status": client.vehicle_status,
+            "vehicle-status": client.vehicle_status,
             "favorite": client.favorite_vehicles,
             "msg": client.message_count,
         }
         if action not in actions:
-            print(f"用法: python3 {sys.argv[0]} [auth|vehicle-init|hb|detail|status|favorite|msg]")
+            print(f"用法: python3 {sys.argv[0]} "
+                  f"[auth|vehicle-init|hb|detail|status|favorite|msg] [--json]")
             sys.exit(1)
-        print(json.dumps(_mask(actions[action]()), ensure_ascii=False, indent=2))
+        result = actions[action]()
+        if action in ("status", "vehicle-status") and "--json" not in sys.argv[2:]:
+            payload = result.get("data")
+            if (result.get("status") != 200 or not isinstance(payload, dict)
+                    or payload.get("code") not in ("0", 0, "success")):
+                print(f"[错误] 车辆状态查询失败（HTTP {result.get('status')}）: "
+                      f"{json.dumps(_mask(payload), ensure_ascii=False)[:300]}")
+                sys.exit(2)
+            print(format_vehicle_status(payload.get("data")))
+        else:
+            print(json.dumps(_mask(result), ensure_ascii=False, indent=2))

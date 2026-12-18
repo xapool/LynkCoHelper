@@ -191,7 +191,10 @@ Telegram 请求遵循 `requests` 的系统代理环境变量，例如 `HTTPS_PRO
 python3 geely_gric.py auth          # 领克登录态 -> access-code -> GRIC JWT，写回配置
 python3 geely_gric.py vehicle-init  # 获取默认车辆并生成 identifier/series，写回配置
 python3 geely_gric.py hb            # 验证 GRIC 请求；需要有效凭据和车辆配置
+python3 geely_gric.py status        # 车辆状态汇总（电压/油量/胎压/保养等），--json 打原始响应
 ```
+
+`status` 请求 `/ms-vehicle-status/api/v2.0/vehicle/status/latest?latest=&target=new`；整条 query 原样参与签名，`latest=` 的空参数不能省略，删掉即 401。
 
 `GrwbClient()` 在没有显式 JWT 和 `GEELY_GRIC_JWT` 时使用 `load_jwt()`：先读取尚未过期的 `geely_env.json` 缓存，否则重新执行认证并回写。手动传入的 JWT 优先于环境变量；设置 `GEELY_GRIC_JWT` 后直接使用该值，不会替它自动续期。设备 ID 与车辆头的环境变量优先于文件中的值。
 
