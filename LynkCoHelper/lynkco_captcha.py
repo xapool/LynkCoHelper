@@ -13,9 +13,18 @@ captcha4.geely.com 上完成滑块/点选，再把 4 个凭据
 （lotNumber/captchaOutput/genTime/passToken）回填到
 POST /auth/v1/security/geeTestV4/validate。
 
-本模块只负责"把 captchaId 换成这 4 个凭据"这一段：调用 CapSolver 或
-2Captcha 的 createTask / getTaskResult 接口。服务商的任务类型都是
-ProxyLess（由服务商侧浏览器/IP 完成挑战），只需 captchaId 即可：
+本模块只负责"把 captchaId 换成这 4 个凭据"这一段。四种 provider：
+
+    offline  纯 Python 自己打 /verify（不启浏览器、不调第三方），只对这套白标部署
+             有效，实现在 lynkco_gt4_offline.py；实测 10/10、单次约 270ms。
+    local    本机 Chrome + CDP 跑真机页面，实现在 lynkco_local_solver.py。
+    capsolver / twocaptcha
+             第三方解码服务；两家都按极验公共域名加载，对这套白标部署无效
+             （-50103 not captcha / ERROR_SERVER_EXCEPTION / UNSOLVABLE），
+             保留仅为可移植性。
+
+第三方服务商的任务类型都是 ProxyLess（由服务商侧浏览器/IP 完成挑战），
+只需 captchaId 即可：
 
     CapSolver: {"type": "GeeTestTaskProxyLess", "websiteURL": ..., "captchaId": ...}
     2Captcha:  {"type": "GeeTestTaskProxyless", "websiteURL": ..., "version": 4,
@@ -28,7 +37,7 @@ gen_time / pass_token）。
 
     {
       "captcha": {
-        "provider": "capsolver",          # capsolver | twocaptcha，留空表示关闭自动打码
+        "provider": "offline",            # offline | local | capsolver | twocaptcha，留空=关闭
         "apiKey": "",
         "websiteUrl": "https://captcha4.geely.com/www/gt4-index.html",
         "proxy": "",                      # 可选，服务商侧需要住宅代理时填
@@ -62,9 +71,14 @@ PROVIDER_2CAPTCHA = "twocaptcha"
 # 本地浏览器打码：不依赖第三方服务，用本机 Chrome 打开白标挑战页完成验证，
 # 适合服务商不支持的白标/私有部署（实现见 lynkco_local_solver.py）。
 PROVIDER_LOCAL = "local"
+# 纯 Python 打码：不启浏览器，自己拼 w 打 /verify（实现见 lynkco_gt4_offline.py）。
+# 只对这套白标部署有效，依赖从服务端 SDK 里提取的常量，详见该模块头部说明。
+PROVIDER_OFFLINE = "offline"
 
 CAPSOLVER_DEFAULT_BASE = "https://api.capsolver.com"
 TWOCAPTCHA_DEFAULT_BASE = "https://api.2captcha.com"
+# offline 的 apiBase 指极验接口域名本身（不是打码服务商）
+OFFLINE_DEFAULT_BASE = "https://captcha4.geely.com"
 
 # 极验 V4 挑战页（App 内 WebView 加载的 gt4-index.html）作为 websiteURL。
 # 服务商只用它做站点标识，不要求真的能匿名打开。
@@ -86,6 +100,10 @@ _PROVIDER_ALIASES = {
     "local": PROVIDER_LOCAL,
     "browser": PROVIDER_LOCAL,
     "chrome": PROVIDER_LOCAL,
+    "offline": PROVIDER_OFFLINE,
+    "pure": PROVIDER_OFFLINE,
+    "python": PROVIDER_OFFLINE,
+    "http": PROVIDER_OFFLINE,
 }
 
 _REDACTED = "[REDACTED]"
@@ -135,8 +153,8 @@ class CaptchaConfig:
 
     @property
     def enabled(self) -> bool:
-        # 本地浏览器方案不需要 API Key
-        if self.provider == PROVIDER_LOCAL:
+        # 本地浏览器 / 纯 Python 方案都不需要 API Key
+        if self.provider in (PROVIDER_LOCAL, PROVIDER_OFFLINE):
             return True
         return bool(self.provider and self.api_key)
 
@@ -147,7 +165,7 @@ class CaptchaConfig:
             "provider": self.provider,
             # 只保留前缀与长度，足够确认"配的是哪把 Key"，不足以还原
             **({"apiKey": (f"{key[:3]}***({len(key)} chars)" if key else "")}
-               if self.provider != PROVIDER_LOCAL else {}),
+               if self.provider not in (PROVIDER_LOCAL, PROVIDER_OFFLINE) else {}),
             "websiteUrl": self.website_url,
             "proxy": self._mask_url(self.proxy),
             "apiBase": self.api_base,
@@ -157,6 +175,8 @@ class CaptchaConfig:
                 "cdpUrl": self.cdp_url or "（未配置，自动拉起 headless Chrome）",
                 "userAgent": self.user_agent or "（默认 Android WebView UA）"}
                if self.provider == PROVIDER_LOCAL else {}),
+            **({"attempts": self.attempts, "timeoutSeconds": self.http_timeout}
+               if self.provider == PROVIDER_OFFLINE else {}),
         }
 
     @staticmethod
@@ -258,8 +278,8 @@ def load_captcha_config(provider: str = None) -> CaptchaConfig:
         env_value("LYNKCO_CAPTCHA_PROVIDER") or str(section.get("provider") or ""))
     normalized = normalize_provider(raw_provider)
     if raw_provider and not normalized:
-        print(f"[警告] 未知的打码服务商 {raw_provider!r}，支持 capsolver / twocaptcha / local，"
-              f"已跳过自动打码")
+        print(f"[警告] 未知的打码服务商 {raw_provider!r}，"
+              f"支持 capsolver / twocaptcha / local / offline，已跳过自动打码")
 
     api_key = env_value("LYNKCO_CAPTCHA_API_KEY") or str(section.get("apiKey") or "")
     config = CaptchaConfig(
@@ -292,6 +312,8 @@ def load_captcha_config(provider: str = None) -> CaptchaConfig:
         config.api_base = CAPSOLVER_DEFAULT_BASE
     elif normalized == PROVIDER_2CAPTCHA:
         config.api_base = TWOCAPTCHA_DEFAULT_BASE
+    elif normalized == PROVIDER_OFFLINE:
+        config.api_base = OFFLINE_DEFAULT_BASE
     return config
 
 
@@ -543,6 +565,10 @@ def make_solver(config: CaptchaConfig = None, session=None):
         # 延迟导入：只在真正用 local 时才要求 Chrome / websocket-client
         from lynkco_local_solver import LocalBrowserSolver
         return LocalBrowserSolver(config, session=session)
+    if config.provider == PROVIDER_OFFLINE:
+        # 延迟导入：offline 只用 requests/Pillow/pycryptodome，不碰浏览器
+        from lynkco_gt4_offline import OfflineSolver
+        return OfflineSolver(config, session=session)
     solver_cls = _SOLVERS.get(config.provider)
     if not solver_cls:
         return None
@@ -610,6 +636,19 @@ def probe(captcha_id: str, server: str = "", config: CaptchaConfig = None, sessi
     """
     config = config or load_captcha_config()
     server = server or config.api_subdomain or "captcha4.geely.com"
+
+    if config.provider == PROVIDER_OFFLINE:
+        solver = make_solver(config, session=session)
+        try:
+            solution = solver.solve(captcha_id, website_url=None, api_server=server)
+            print(f"[OK]   offline: lot_number={solution.lot_number[:8]}… "
+                  f"gapX={solution.raw.get('gapX')} attempts={solution.raw.get('attempt')} "
+                  f"score={solution.raw.get('score')}")
+            return [{"variant": "offline 纯 HTTP", "ok": True}]
+        except CaptchaSolverError as exc:
+            print(f"[FAIL] offline 纯 HTTP: stage={exc.stage} {str(exc)[:200]}")
+            return [{"variant": "offline 纯 HTTP", "ok": False, "code": exc.code,
+                     "message": str(exc)}]
 
     if config.provider == PROVIDER_LOCAL:
         solver = make_solver(config, session=session)

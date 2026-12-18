@@ -177,6 +177,111 @@ class ConfigToleranceTests(unittest.TestCase):
         self.assertIsInstance(data["captcha"]["attempts"], int)
 
 
+class OfflineProviderTests(unittest.TestCase):
+    """provider=offline（纯 Python 打码）的接入契约与算法不变量。"""
+
+    def test_aliases_normalize(self):
+        for name in ("offline", "pure", "python", "http", " OFFLINE "):
+            self.assertEqual(captcha.normalize_provider(name), captcha.PROVIDER_OFFLINE)
+
+    def test_enabled_without_api_key(self):
+        config = captcha.CaptchaConfig(provider=captcha.PROVIDER_OFFLINE)
+        self.assertTrue(config.enabled)
+        masked = config.masked()
+        self.assertNotIn("apiKey", masked)
+        self.assertNotIn("chromeBin", masked)
+        self.assertEqual(masked["attempts"], config.attempts)
+        self.assertEqual(masked["timeoutSeconds"], config.http_timeout)
+
+    def test_api_base_defaults_to_white_label_host(self):
+        with patch.dict(os.environ, {}, clear=True):
+            config = captcha.load_captcha_config("offline")
+        self.assertEqual(config.provider, captcha.PROVIDER_OFFLINE)
+        self.assertEqual(config.api_base, captcha.OFFLINE_DEFAULT_BASE)
+
+    def test_make_solver_builds_offline_solver(self):
+        solver = captcha.make_solver(captcha.CaptchaConfig(provider=captcha.PROVIDER_OFFLINE))
+        self.assertEqual(solver.provider, "offline")
+        self.assertEqual(solver.config.provider, captcha.PROVIDER_OFFLINE)
+
+    def _solver(self):
+        from lynkco_gt4_offline import OfflineSolver
+        return OfflineSolver(captcha.CaptchaConfig(provider=captcha.PROVIDER_OFFLINE))
+
+    def test_solve_maps_credentials_and_raw(self):
+        solver = self._solver()
+        cred = {"captcha_id": "cid", "lot_number": "lot-1", "pass_token": "pass-1",
+                "gen_time": "1797597187", "captcha_output": "out-1",
+                "gap_left": 195, "answer": 184, "attempts": 2, "round": 1,
+                "score": "1", "track_points": 59}
+        with patch.object(solver._client, "solve", return_value=cred) as call:
+            solution = solver.solve("cid-2")
+        self.assertEqual(call.call_args.kwargs["rounds"], 4)   # attempts 默认 4
+        self.assertEqual(solution.lot_number, "lot-1")
+        self.assertEqual(solution.captcha_output, "out-1")
+        self.assertEqual(solution.raw["attempt"], 2)
+        self.assertEqual(solution.raw["gapX"], 195)
+        self.assertEqual(solution.raw["trackPoints"], 59)
+        self.assertEqual(solution.validate_body("acc")["captchaOutput"], "out-1")
+        self.assertEqual(solver._client.captcha_id, "cid-2")
+
+    def test_solve_wraps_engine_error_with_stage(self):
+        from lynkco_gt4_offline import OfflineSolveError
+        solver = self._solver()
+        with patch.object(solver._client, "solve",
+                          side_effect=OfflineSolveError("verify", "boom")):
+            with self.assertRaises(captcha.CaptchaSolverError) as ctx:
+                solver.solve("cid")
+        self.assertEqual(ctx.exception.stage, "verify")
+        self.assertEqual(ctx.exception.provider, "offline")
+        self.assertTrue(ctx.exception.retriable)
+
+    def test_track_keeps_invariants(self):
+        from lynkco_gt4_offline import build_track
+        for answer in (37, 120, 187):
+            track = build_track(answer, 1000)
+            self.assertTrue(track)
+            self.assertEqual(sum(d[0] for d in track), answer)      # 位移总和 = answer
+            self.assertEqual(sum(d[2] for d in track), 1000)        # 时间总和 = passtime
+            self.assertTrue(all(d[0] >= 0 for d in track))          # 不回退
+            self.assertFalse(any(d[0] == 0 and d[1] == 0 for d in track))  # 无纯停顿样本
+            self.assertTrue(all(d[2] > 0 for d in track))
+
+    def test_payload_carries_track_and_synced_passtime(self):
+        from lynkco_gt4_offline import Gt4OfflineClient, build_track
+        client = Gt4OfflineClient()
+        track = build_track(180, 1200)
+        payload = client._payload(180, track)
+        self.assertEqual(payload["trackOffset"], track)
+        self.assertEqual(payload["passtime"], sum(d[2] for d in track))
+        self.assertEqual(payload["type"], "slide")
+        self.assertEqual(payload["answer"], 180)
+        self.assertEqual(payload["geetest"], "captcha")
+        # 不带轨迹时退化成最小 payload，passtime 仍独立取值
+        minimal = client._payload(180)
+        self.assertNotIn("trackOffset", minimal)
+        self.assertGreaterEqual(minimal["passtime"], 700)
+
+    def test_w_envelope_layout_is_aes_plus_rsa(self):
+        from lynkco_gt4_offline import MODULUS_HEX, build_w
+        self.assertEqual(int(MODULUS_HEX, 16).bit_length(), 1024)
+        w = build_w('{"a":1}')          # 7 字节 -> PKCS7 补到 16 字节
+        self.assertTrue(all(c in "0123456789abcdef" for c in w))
+        self.assertEqual(len(w) - 256, 32)   # 尾巴 256 hex 是 RSA 密文
+        self.assertEqual(len(w) % 32, 0)
+
+    def test_gap_left_finds_block_edge(self):
+        from PIL import Image
+        from lynkco_gt4_offline import gap_left
+        bg = Image.new("RGB", (300, 200), (10, 10, 10))
+        full = bg.copy()
+        for x in range(188, 248):
+            for y in range(98, 154):
+                full.putpixel((x, y), (250, 250, 250))
+        self.assertEqual(gap_left(bg, full), 188)
+        self.assertIsNone(gap_left(bg, Image.new("RGB", (200, 200), (10, 10, 10))))
+
+
 class SolverPayloadTests(unittest.TestCase):
     def _config(self, provider=captcha.PROVIDER_CAPSOLVER, proxy=''):
         return captcha.CaptchaConfig(provider=provider, api_key='KEY-123456', proxy=proxy,
