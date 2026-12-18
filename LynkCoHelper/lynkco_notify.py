@@ -53,6 +53,56 @@ def _extract_point(energy_resp: dict) -> str:
     return str((energy_resp.get("data") or {}).get("point", "?"))
 
 
+# 12V 电瓶告警阈值（伏）：低于 WARN 标题加 ⚠️，低于 CRITICAL 升级为红标
+VOLTAGE_WARN = 12.0
+VOLTAGE_CRITICAL = 11.8
+
+
+def voltage_alert(value) -> tuple[str, str]:
+    """电压档位：返回 (等级, 标记)。
+
+    等级取 "critical" / "warn" / ""（正常或值无效）；标记是标题与正文用的⚠️/🚨。
+    纯状态判断，不做单位换算，value 直接来自接口字符串。
+    """
+    try:
+        volts = float(value)
+    except (TypeError, ValueError):
+        return "", ""
+    if volts < VOLTAGE_CRITICAL:
+        return "critical", "🚨"
+    if volts < VOLTAGE_WARN:
+        return "warn", "⚠️"
+    return "", ""
+
+
+def build_notify_title(base_title: str, vehicle_status: dict) -> tuple[str, str]:
+    """按 12V 电压生成推送标题与 Bark 等级，返回 (标题, level)。
+
+    低于 12V 标题前面加 ⚠️，低于 11.8V 换成 🚨 并让 Bark 用 critical
+    （iOS 上是红标/持续提醒）。没有电压或电压正常时标题原样、level 为 None。
+    """
+    status = vehicle_status if isinstance(vehicle_status, dict) else {}
+    level, mark = voltage_alert(status.get("voltage"))
+    title = f"{mark} {base_title}" if mark else base_title
+    return title, ("critical" if level == "critical" else None)
+
+
+def _format_voltage(value) -> str:
+    """12V 电压格式化成两位小数；无效返回空串（该行不出现）。"""
+    try:
+        return f"{float(value):.2f} V"
+    except (TypeError, ValueError):
+        return ""
+
+
+def _format_count(value, unit: str) -> str:
+    """接口把数值都当字符串发（"40" / "7221.000"），统一按整数渲染。"""
+    try:
+        return f"{float(value):.0f} {unit}"
+    except (TypeError, ValueError):
+        return ""
+
+
 def _extract_growth(growth_resp: dict) -> tuple[str, str]:
     data = growth_resp.get("data") or {}
     level = data.get("accountLevelVo") or data
@@ -185,6 +235,29 @@ def build_markdown_report(result: dict) -> str:
     except (ValueError, TypeError):
         delta_str = ""
     lines.append(f"- {point_before} → **{point_after}** {delta_str}".rstrip())
+
+    # --- 车辆状态（GRIC，可选）---
+    # 只推电压与距保养；result["vehicle_status"] 由 lynkco_daily_tasks 填充，
+    # 未配置 GRIC 或接口失败时为空，整段不出现。
+    # 车辆信息是附加段：结构不对就当没有，绝不让它把整份报告搞崩
+    vehicle = result.get("vehicle_status")
+    if not isinstance(vehicle, dict):
+        vehicle = {}
+    voltage = _format_voltage(vehicle.get("voltage"))
+    level, mark = voltage_alert(vehicle.get("voltage"))
+    service = [f"**{text}**" for text in (
+        _format_count(vehicle.get("daysToService"), "天"),
+        _format_count(vehicle.get("distanceToService"), "km"),
+    ) if text]
+    # 一个值都没有时整段不出现，避免只留一个空标题
+    if voltage or service:
+        lines.append("\n" + (f"### {mark} 车辆状态" if mark else "### 🚗 车辆状态"))
+        if voltage:
+            note = {"critical": "（过低 <11.8V，尽快补电）",
+                    "warn": "（偏低 <12V）"}.get(level, "")
+            lines.append(f"- 12V 电压：**{voltage}**{note}")
+        if service:
+            lines.append(f"- 距保养：{' / '.join(service)}")
 
     return "\n".join(lines)
 
@@ -493,11 +566,17 @@ def reset_token_alert_state() -> None:
 
 
 def send_notifications(title: str, markdown_body: str, *, group: str = "LynkCo签到",
-                       icon: str = None, open_url: str = None) -> dict:
-    """Send to every configured channel and return one result per channel."""
+                       icon: str = None, open_url: str = None,
+                       level: str = None) -> dict:
+    """Send to every configured channel and return one result per channel.
+
+    level 只作用于 Bark（critical 会在 iOS 上以红色/持续提醒呈现），其余
+    渠道没有等级概念，标题里的 ⚠️/🚨 前缀已经保证可见性。
+    """
     senders = {
         "bark": lambda: send_bark_notification(
-            title, markdown_body, group=group, icon=icon, open_url=open_url
+            title, markdown_body, group=group, icon=icon, open_url=open_url,
+            level=level or "active"
         ),
         "feishu": lambda: send_feishu_notification(title, markdown_body, open_url=open_url),
         "dingtalk": lambda: send_dingtalk_notification(title, markdown_body, open_url=open_url),

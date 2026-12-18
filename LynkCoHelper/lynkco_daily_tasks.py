@@ -17,7 +17,8 @@ import time
 
 from lynkco_common import env_value, mask_sensitive
 from lynkco_login import load_token
-from lynkco_notify import build_markdown_report, send_notifications
+from lynkco_notify import (build_markdown_report, build_notify_title,
+                          send_notifications)
 from lynkco_sign import LynkCoSignClient
 from lynkco_share import LynkCoShareClient
 
@@ -32,6 +33,51 @@ def get_my_energy(client: LynkCoSignClient) -> dict:
     """查询当前账号的能量体积分（GET /app/energy/myEnergy，与签到共用同一网关/签名体系）。"""
     resp = client._request("GET", EP_MY_ENERGY)
     return resp.json()
+
+
+def _short_time(ms) -> str:
+    """毫秒时间戳 -> "MM-DD HH:MM"；无效返回空串（推送里不显示括号）。"""
+    try:
+        return time.strftime("%m-%d %H:%M", time.localtime(int(float(ms)) / 1000))
+    except (TypeError, ValueError, OSError, OverflowError):
+        return ""
+
+
+def fetch_vehicle_status() -> dict:
+    """取 GRIC 车辆状态中要推送的量：12V 电压、距保养天数、距保养里程。
+
+    updateAt 只用于日志排查（推送里不带时间戳），保留它便于判断电压是不是
+    昨天的旧值。未配置 GRIC 凭据、接口异常或字段缺失一律返回 {}，不抛异常：
+    车辆信息是附加项，不能拖累签到/分享——CI 的 daily-tasks 只配了
+    LYNKCO_APP_SECRETS、没有 geely_env.json，那条链路会静默跳过。
+    """
+    try:
+        from geely_gric import GrwbClient
+    except Exception as e:
+        print(f"[信息] 跳过车辆状态：GRIC 模块不可用（{e}）")
+        return {}
+
+    try:
+        resp = GrwbClient().vehicle_status()
+    except Exception as e:
+        print(f"[警告] 车辆状态获取失败（不影响签到/分享结果）: {e}")
+        return {}
+
+    payload = resp.get("data")
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if (resp.get("status") != 200 or not isinstance(data, dict)
+            or payload.get("code") not in ("0", 0, "success")):
+        print(f"[警告] 车辆状态接口异常（HTTP {resp.get('status')}），跳过该段")
+        return {}
+
+    maint = data.get("additionalMaintenanceStatus") or {}
+    picked = {
+        "voltage": maint.get("voltage"),
+        "daysToService": maint.get("daysToService"),
+        "distanceToService": maint.get("distanceToService"),
+        "updateAt": _short_time(data.get("updateTime")),
+    }
+    return {k: v for k, v in picked.items() if v not in (None, "")}
 
 
 def run_daily_tasks(token: str, do_share: bool = True) -> dict:
@@ -101,16 +147,29 @@ def run_and_notify() -> dict:
     result = run_daily_tasks(token, do_share=True)
     print(json.dumps(mask_sensitive(result), ensure_ascii=False, indent=2))
 
+    print("\n=== 查询车辆状态（GRIC，可选）===")
+    # 双保险：fetch_vehicle_status() 内部已经吞掉所有异常，这里再兜一层，
+    # 保证 GRIC 的任何失败都不会中断签到/分享的推送。
+    try:
+        result["vehicle_status"] = fetch_vehicle_status()
+    except Exception as e:
+        print(f"[警告] 车辆状态步骤异常（不影响签到/分享结果）: {e}")
+        result["vehicle_status"] = {}
+    if result["vehicle_status"]:
+        print(json.dumps(result["vehicle_status"], ensure_ascii=False, indent=2))
+
     markdown_body = build_markdown_report(result)
     print("\n=== 推送内容预览 ===")
     print(markdown_body)
 
     icon = env_value("LYNKCO_BARK_ICON") or None
+    title, bark_level = build_notify_title("领克App · 每日任务", result.get("vehicle_status"))
     try:
         notify_result = send_notifications(
-            title="领克App · 每日任务",
+            title=title,
             markdown_body=markdown_body,
             icon=icon,
+            level=bark_level,
         )
     except Exception as e:
         # 推送失败（网络问题/代理超时等）不应影响签到/分享本身已经成功执行
