@@ -166,11 +166,14 @@ def find_heap_regions(serial, pid, max_mb):
 def dump_region(serial, pid, start, end):
     """流式拉取一段内存（exec-out 避免 shell tty 污染二进制）。"""
     size = end - start
-    skip, cnt = start // 4096, size // 4096
+    # 1MB/块：4096 字节块在 adb 上实测只有 ~1MB/s，壳崩溃前十几秒的窗口
+    # 只够读十几 MB（run 50234375340）；放大到 1MB 后同样的窗口能多读一个量级。
+    block = 1048576
+    skip, cnt = start // block, size // block
     data = adb("exec-out",
-               f"dd if=/proc/{pid}/mem bs=4096 skip={skip} count={cnt}",
+               f"dd if=/proc/{pid}/mem bs={block} skip={skip} count={cnt}",
                serial=serial, binary=True, timeout=1800)
-    return data[:cnt * 4096]
+    return data[:cnt * block]
 
 
 def printable_run(data, off):

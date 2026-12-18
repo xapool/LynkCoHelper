@@ -168,12 +168,14 @@ def app_main_pid():
     return None
 
 
-def snapshot_heap(pid, snap_dir, seq, block_mb=32):
-    """dump 目标进程 dalvik 主堆到分块文件，高地址块优先。
+def snapshot_heap(pid, snap_dir, seq, block_mb=8):
+    """dump 目标进程 dalvik 主堆到分块文件，低地址块优先。
 
-    壳在 SDK init 后不久即 SIGSEGV（libndk 翻译），存活窗口只有几秒；
-    新分配的对象（解密后的密钥/配置对象）偏向堆高地址端，因此从堆尾
-    向堆头分块 dump：进程崩溃前的 partial 快照最可能覆盖到密钥。
+    壳在 SDK init 后不久即 SIGSEGV（libndk 翻译），存活窗口只有十几秒；
+    ART region space 从区间起点向上分配，刚启动的进程里 SDK 初始化创建
+    的配置对象（含解密后的密钥）就落在低端，1GB 保留区的高地址部分是
+    未触碰的零页。实测（run 50234375340）：25 号高地址优先的旧策略只
+    读到顶部 18MB 零页，三层候选全 0。故从区间起点向高分块 dump。
     返回本轮写入的文件路径列表（可能为空）。"""
     try:
         regions = gk.find_heap_regions(None, pid, 400)
@@ -182,13 +184,13 @@ def snapshot_heap(pid, snap_dir, seq, block_mb=32):
     files = []
     bs = block_mb * 1048576
     for start, end, _name in regions:
-        # 从高到低切块：[(max(start, end-bs), end), ..., (start, start+bs)]
+        # 从低到高切块：[(start, start+bs), ..., (max(start, end-bs), end)]
         blocks = []
-        hi = end
-        while hi > start:
-            lo = max(start, hi - bs)
+        lo = start
+        while lo < end:
+            hi = min(end, lo + bs)
             blocks.append((lo, hi))
-            hi = lo
+            lo = hi
         for lo, hi in blocks:
             path = os.path.join(snap_dir, f"heap_{seq:03d}_{lo:x}.bin")
             try:
