@@ -241,21 +241,31 @@ class OfflineProviderTests(unittest.TestCase):
         for answer in (37, 120, 187):
             track = build_track(answer, 1000)
             self.assertTrue(track)
-            self.assertEqual(sum(d[0] for d in track), answer)      # 位移总和 = answer
+            # 真机样本：末位 = 按下点 + answer（trackOffset 记的是相对拖动起点的绝对位置）
+            self.assertEqual(sum(d[0] for d in track), track[0][0] + answer)
             self.assertEqual(sum(d[2] for d in track), 1000)        # 时间总和 = passtime
-            self.assertTrue(all(d[0] >= 0 for d in track))          # 不回退
+            # 真人轨迹里有大量回摆（样本 29% 的步为负向），所以要求的是一个区间
+            ratio = sum(1 for d in track if d[0] < 0) / len(track)
+            self.assertTrue(0.10 <= ratio <= 0.45, ratio)
             self.assertEqual(track[0][2], 0)                        # 首段是按下点，dt=0
             self.assertTrue(all(d[2] >= 0 for d in track))
             self.assertGreater(sum(d[2] for d in track[1:]), 0)
 
-    def test_track_sampling_matches_real_device(self):
-        """真机 1.26s 的轨迹是 38 段、~33ms 一档（2026-12-19 抓到的明文）。"""
+    def test_track_matches_human_sample_shape(self):
+        """形态对齐 2026-12-19 真人样本（45 段 / 1831ms / 29% 负向 / 末尾 602ms 悬停）。"""
         from lynkco_gt4_offline import build_track
-        track = build_track(185, 1264)
-        self.assertEqual(len(track), 38)
-        self.assertEqual(sum(d[2] for d in track), 1264)
-        gaps = sorted({d[2] for d in track[1:]})
-        self.assertTrue(25 <= gaps[0] and gaps[-1] <= 40, gaps)
+        track = build_track(199, 1831)
+        press = track[0][0]
+        self.assertEqual(sum(d[0] for d in track) - press, 199)   # 末位 = 按下点 + answer
+        self.assertEqual(sum(d[2] for d in track), 1831)
+        self.assertEqual(track[0][2], 0)                          # 按下点 dt=0
+        self.assertEqual(track[-1][0], 0)
+        self.assertEqual(track[-1][1], 0)
+        self.assertGreater(track[-1][2], 200)                     # 抬手前的静止悬停
+        self.assertTrue(40 <= len(track) <= 56, len(track))       # 真人 45 段
+        negatives = [d[0] for d in track if d[0] < 0]
+        self.assertGreaterEqual(len(negatives) / len(track), 0.15)
+        self.assertLessEqual(len(negatives) / len(track), 0.45)    # 真人 0.29
 
     def test_payload_matches_real_device_shape(self):
         """字段名/顺序对齐真机明文：没有 pow_*，指纹位是 gct/yodt/em。"""

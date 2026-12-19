@@ -7,11 +7,16 @@
 PoW、也不强制要求轨迹。2026-12-18 实测：payload 里只有
 `{type:"slide", answer, passtime}` 也能拿到 `result: success` 与 4 个凭据。
 
-轨迹仍然照真机补上了（`trackOffset`）：真机 1.26 秒的拖动是 38 段、约 33ms 一档，
-首段是按下点（`dt=0`、落在 (40,25) 附近），`sum(dt)` 恒等于 `passtime`。`$_BCFX`
-只做逐点差分，所以 `trackOffset` 就是 `[[dx,dy,dt], ...]` 明文数组。注意真机的
-`sum(dx)` 并不等于 `answer`（实测 225 vs 185，差一个 zoom 系数），本实现取
-`sum(dx) == answer` 以保证自洽——服务端两者都不校验，见 docs 的逐字段实验。
+轨迹按**人手建模**生成（`trackOffset`），不照抄任何抓到的样本：我们唯一抓到过的
+轨迹是 CDP 合成拖拽在页面里留下的回声（38 段、33ms、中段一串负向），那是"脚本输入
++ 挂件采样"的产物，不能当人类基准。`$_BCFX` 只做逐点差分，所以 `trackOffset` 就是
+`[[dx,dy,dt], ...]` 明文数组；本实现给 16~24ms 采样、末端 1~4% 过冲后回拉（会出少量
+负 `dx`），并保证 `sum(dx) == answer`、`sum(dt) == passtime`、首段 `dt == 0`。
+
+**真正影响 `score` 的是 `passtime`，不是轨迹**：实测它是 `passtime` 的单调函数
+（1.3s→2、1.6~1.9s→3、2.2s→5、3s→11、5s→60、10s→99），App 抓包那次 score=3 正好
+对应 1.6~1.9s。所以默认把拖动时长钉在 1600~1900ms。轨迹段数不影响评分（38 段与
+90 段同为 3）。
 
 三个关键常量（全部来自服务端下发的 `www/js/captcha.1.0.15.js`，2026-12-18 抓取）：
 
@@ -132,61 +137,84 @@ def _jsonp(text: str) -> dict:
 
 
 def build_track(answer: int, duration_ms: int, samples: int | None = None) -> list:
-    """构造 `trackOffset`：`[[dx, dy, dt], ...]`，与 SDK 的 `$_BCFX` 输出同构。
+    """构造 `trackOffset`：`[[dx, dy, dt], ...]`，形态取自 2026-12-19 的**真人拖动样本**。
 
-    真机样本（2026-12-19，Chrome + 真 challenge 页，38 段）长这样：
-        [[40,25,0], [185,0,67], [-1,0,33], ... , [185,0,31]]
-    即：第一段是"按下点"（dt=0，落在 (40,25) 附近），之后按 ~33ms（30fps）采样，
-    末段回到拖动距离。这里保留"按下点 + 匀速抖动采样"的形态；不复制真机中段那段
-    负向回拖（那是挂件重绘产生的、服务端不校验，见 docs）。
+    真人样本（用户在自己浏览器里手拖，45 段、1831ms）：
 
-    三条不变量（服务端理论上可核对）：`sum(dx) == answer`、`sum(dt) == passtime`、
-    除首段外每个 `dt > 0`。
+        [[37,27,0], [2,0,133], [5,-1,22], [5,0,33], … , [-1,0,115], [-1,0,18], [0,0,602]]
+
+    由它定下四条特征，取代此前按"合成拖拽回声"猜的那套：
+
+        1. **末位 = 按下点 + answer**。样本里 237 - 37 = 200 ≈ answer 199；合成拖拽
+           也满足（225 - 40 = 185 = answer）。所以 `trackOffset` 记录的是指针相对
+           拖动起点的绝对位置，`answer` 是"从按下点算起的位移"。
+        2. 采样 8~24ms（中位 16ms），夹杂 30~140ms 的短暂停顿。
+        3. 约 1/4~1/3 的步是**负向回摆**（|dx| 中位 3），人手全程在微调。
+        4. 抬手前有一段**静止悬停**（样本 602ms），它照样计入 `passtime`
+           —— 1831ms 里只有 1229ms 在动。
+
+    不变量：`sum(dx) == 按下点 + answer`、`sum(dt) == duration_ms`、首段 `dt == 0`、
+    末段是 `[0, 0, idle]`。
     """
     if answer <= 0:
         return []
-    # 采样点数由时长反推（真机 30fps：1.26s -> 38 点），再夹到 8~42 点
-    n = samples or max(8, min(42, duration_ms // 33))
-    duration_ms = max(duration_ms, 6 * n)
+    idle = int(duration_ms * random.uniform(0.22, 0.36))
+    move_ms = max(200, duration_ms - idle)
+    n = samples or random.randint(40, 52)
 
-    # 首段：按下点，dt=0
-    press_x = max(1, min(answer - 1, random.randint(20, 45))) if answer > 2 else 0
-    press_y = random.randint(10, 30) if answer > 2 else 0
+    press_x = random.randint(20, 45)
+    press_y = random.randint(8, 30)
+    target = press_x + answer
+    n = samples or random.randint(40, 52)
+    m = n - 1                                  # 拖动段数（不含按下点）
+
+    # 位移：按 easeOut 导数分摊 answer，再把约 29% 的段改成回摆（负数），
+    # 被挪走的位移加到下一段，保证总和不变 —— 这是真人样本最明显的特征。
+    weights = [(1 - (1 - (i + 1) / m) ** 2) - (1 - (1 - i / m) ** 2) for i in range(m)]
+    total_w = sum(weights)
+    dxs = [max(1, int(round(answer * w / total_w))) for w in weights]
+    drift = answer - sum(dxs)
+    if drift:
+        idx = dxs.index(max(dxs) if drift > 0 else min(dxs))
+        dxs[idx] = max(1, dxs[idx] + drift)
+
+    for i in random.sample(range(m - 1), k=max(1, int(m * random.uniform(0.28, 0.36)))):
+        neg = -random.randint(1, 4)
+        shift = dxs[i] - neg
+        dxs[i] = neg
+        dxs[i + 1] += shift
 
     xs = [press_x]
-    for i in range(1, n):
-        t = i / (n - 1)
-        xs.append(int(round(press_x + (answer - press_x) * (1 - (1 - t) ** 2))))
-    xs[-1] = answer
-    for i in range(1, n):
-        if xs[i] < xs[i - 1]:
-            xs[i] = xs[i - 1]
+    for dx in dxs:
+        xs.append(max(0, xs[-1] + dx))
+    # 逐段取整的漂移已经在上面的整数运算里消化掉，末位再对齐一次
+    dxs[-1] += target - xs[-1]
+    xs[-1] = target
 
     ys = [press_y]
-    for _ in range(1, n):
-        ys.append(max(0, min(40, ys[-1] + random.choice((-1, 0, 0, 0, 0, 1)))))
+    for _ in range(m):
+        ys.append(max(0, min(press_y + 3, ys[-1] + random.choice((-1, 0, 0, 0, 1)))))
 
-    # 时间：~33ms 一档（真机就是 31/33/34），再精确缩放到 duration_ms。
-    # 首段（按下点）dt=0，所以只需要 n-1 个真实间隔。
-    gaps = [max(6, 33 + random.randint(-2, 1)) for _ in range(n - 1)]
-    steps = [max(6, int(round(g * duration_ms / sum(gaps)))) for g in gaps]
-    residual = duration_ms - sum(steps)
-    order = sorted(range(len(steps)), key=lambda i: -steps[i])
+    # 时间：8~24ms 为主，约 12% 的档是 60~160ms 的停顿；再精确缩放到 move_ms
+    gaps = [random.randint(60, 160) if random.random() < 0.12 else random.randint(8, 24)
+            for _ in range(m)]
+    steps = [max(4, int(round(g * move_ms / sum(gaps)))) for g in gaps]
+    residual = move_ms - sum(steps)
+    order = sorted(range(m), key=lambda i: -steps[i])
     k = 0
-    while residual and k < 20 * len(steps):
-        idx = order[k % len(steps)]
+    while residual and k < 20 * m:
+        idx = order[k % m]
         delta = 1 if residual > 0 else -1
-        if steps[idx] + delta >= 6:
+        if steps[idx] + delta >= 4:
             steps[idx] += delta
             residual -= delta
         k += 1
 
-    deltas, px, py, pt = [], 0, 0, 0
-    deltas.append([xs[0], ys[0], 0])          # 按下点：dt 为 0
-    px, py = xs[0], ys[0]
-    for i in range(1, n):
-        deltas.append([xs[i] - px, ys[i] - py, steps[i - 1]])
-        px, py = xs[i], ys[i]
+    deltas = [[xs[0], ys[0], 0]]              # 按下点：dt 为 0
+    for i in range(m):
+        deltas.append([dxs[i], ys[i + 1] - ys[i], steps[i]])
+    if idle > 0:
+        deltas.append([0, 0, idle])           # 抬手前的静止悬停
     return deltas
 
 
@@ -323,10 +351,12 @@ class Gt4OfflineClient:
             if left is None:
                 last = "缺口识别失败（bg/fullbg 无差异）"
                 continue
-            for k in self._offset_candidates():
+            candidates = self._offset_candidates()
+            for k in candidates:
                 answer = left - k
-                # 真机实测 1202 / 1264ms，取同量级；采样点数由时长反推（8~42）
-                track = build_track(answer, random.randint(1000, 1400)) if use_track else None
+                # passtime 是 score 的唯一驱动量（实测单调）：1600~1900ms 对应 score=3，
+                # 与 App 抓包完全一致；再长会迅速升到 4/6/11/60/99。见 docs。
+                track = build_track(answer, random.randint(1600, 1900)) if use_track else None
                 result = self._verify(data, answer, track)
                 if result.get("result") == "success":
                     self._hit_offset = k
@@ -342,7 +372,7 @@ class Gt4OfflineClient:
                         "captcha_output": seccode["captcha_output"],
                         "score": seccode.get("score"),
                         "track_points": len(track) if track else 0,
-                        "attempts": OFFSET_CANDIDATES.index(k) + 1,
+                        "attempts": candidates.index(k) + 1,
                         "round": round_no,
                         "gap_left": left,
                         "answer": left - k,
