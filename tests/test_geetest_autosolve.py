@@ -244,8 +244,38 @@ class OfflineProviderTests(unittest.TestCase):
             self.assertEqual(sum(d[0] for d in track), answer)      # 位移总和 = answer
             self.assertEqual(sum(d[2] for d in track), 1000)        # 时间总和 = passtime
             self.assertTrue(all(d[0] >= 0 for d in track))          # 不回退
-            self.assertFalse(any(d[0] == 0 and d[1] == 0 for d in track))  # 无纯停顿样本
-            self.assertTrue(all(d[2] > 0 for d in track))
+            self.assertEqual(track[0][2], 0)                        # 首段是按下点，dt=0
+            self.assertTrue(all(d[2] >= 0 for d in track))
+            self.assertGreater(sum(d[2] for d in track[1:]), 0)
+
+    def test_track_sampling_matches_real_device(self):
+        """真机 1.26s 的轨迹是 38 段、~33ms 一档（2026-12-19 抓到的明文）。"""
+        from lynkco_gt4_offline import build_track
+        track = build_track(185, 1264)
+        self.assertEqual(len(track), 38)
+        self.assertEqual(sum(d[2] for d in track), 1264)
+        gaps = sorted({d[2] for d in track[1:]})
+        self.assertTrue(25 <= gaps[0] and gaps[-1] <= 40, gaps)
+
+    def test_payload_matches_real_device_shape(self):
+        """字段名/顺序对齐真机明文：没有 pow_*，指纹位是 gct/yodt/em。"""
+        from lynkco_gt4_offline import GCT_FINGERPRINT, Gt4OfflineClient, build_track
+        payload = Gt4OfflineClient()._payload(185, build_track(185, 1264))
+        self.assertEqual(list(payload), ["serial", "env", "geetest", "gct", "yodt", "em",
+                                         "trackOffset", "type", "answer", "passtime"])
+        self.assertNotIn("pow_msg", payload)
+        self.assertNotIn("pow_sign", payload)
+        self.assertNotIn("nghp", payload)
+        self.assertEqual(payload["gct"], GCT_FINGERPRINT)
+        self.assertEqual(payload["em"]["wd"], 1)
+        self.assertIn("%22roe%22", payload["env"])
+        from lynkco_gt4_offline import YODT, device_serial
+        self.assertEqual(payload["yodt"], YODT)          # 真机里是常量，不是随机
+        first, second = payload["serial"].split("!!")
+        self.assertEqual((len(first), len(second)), (32, 32))
+        # 真机同一 profile 多次 challenge 的 serial 不变 -> 我们也必须稳定
+        self.assertEqual(payload["serial"], device_serial())
+        self.assertEqual(device_serial(), device_serial())
 
     def test_payload_carries_track_and_synced_passtime(self):
         from lynkco_gt4_offline import Gt4OfflineClient, build_track

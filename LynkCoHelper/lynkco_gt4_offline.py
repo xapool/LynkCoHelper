@@ -7,13 +7,11 @@
 PoW、也不强制要求轨迹。2026-12-18 实测：payload 里只有
 `{type:"slide", answer, passtime}` 也能拿到 `result: success` 与 4 个凭据。
 
-轨迹仍然照 App 的行为补上了（`trackOffset`）：抓包里 `w` 的明文是 1088 字节，而我们
-不带轨迹的 payload 只有约 230 字节，差额来自 SDK 的
-`emit('answer', {trackOffset: vn.prototype.$_BCFX(track), ...})`。`$_BCFX` 只做逐点
-差分 —— 输入 `[[x,y,t], ...]`（最多 160 个采样点），输出 `[[dx,dy,dt], ...]`，
-所以 `trackOffset` 就是一个普通的差分数组，`sum(dx)` 必须等于 `answer`、
-`sum(dt)` 必须与 `passtime` 对得上。A/B 实测 8 次：带与不带都能过，`score` 都在 1~2，
-也就是说**它不是必需的**，带上只是让 payload 和真机同构。
+轨迹仍然照真机补上了（`trackOffset`）：真机 1.26 秒的拖动是 38 段、约 33ms 一档，
+首段是按下点（`dt=0`、落在 (40,25) 附近），`sum(dt)` 恒等于 `passtime`。`$_BCFX`
+只做逐点差分，所以 `trackOffset` 就是 `[[dx,dy,dt], ...]` 明文数组。注意真机的
+`sum(dx)` 并不等于 `answer`（实测 225 vs 185，差一个 zoom 系数），本实现取
+`sum(dx) == answer` 以保证自洽——服务端两者都不校验，见 docs 的逐字段实验。
 
 三个关键常量（全部来自服务端下发的 `www/js/captcha.1.0.15.js`，2026-12-18 抓取）：
 
@@ -24,9 +22,13 @@ PoW、也不强制要求轨迹。2026-12-18 实测：payload 里只有
     2. `pt=10` 的算法与极验公共版的 `pt=1` 完全一致：AES-128-CBC（key 为 16 个
        十六进制字符的 ASCII、IV 全 '0'、PKCS7）加密，再用 RSA/PKCS1_v1_5 包裹 key，
        输出 `cipher.hex() + enckey.hex()`。实测换用正确模数后该格式被接受。
-    3. 业务字段名：`serial/pow_msg/pow_sign/env/geetest/gct/nghp/em` 来自 SDK，
-       `type/answer/passtime/trackOffset` 来自滑块 UI 的 `emit('answer', ...)`。
-       该部署没有极验公共版的 `static_path/pow_detail/guard/lib_key/abo/biht` 这一套。
+    3. 业务字段（2026-12-19 从真机页面抓到的明文，共 10 个键，顺序即真实顺序）：
+       `serial`（32hex+"!!"+32hex）、`env`（encodeURIComponent 的 roe 守卫对象）、
+       `geetest`（固定 "captcha"）、`gct`（本构建恒定 -444520933）、
+       `yodt`（_gct nonce，Node 里叫 nghp）、`em`（环境位，wd=1）、
+       `trackOffset`/`type`/`answer`/`passtime`（来自滑块 UI 的 emit('answer')）。
+       **没有** `pow_msg`/`pow_sign`（不下发 pow_detail，SDK 会丢掉 undefined 字段），
+       也没有极验公共版的 `static_path/guard/lib_key/abo/biht` 这一套。
 
 `answer` 的含义是缺口在 300px 原图坐标系里的落点，但服务端比对时带了一圈边框，
 实测 `answer = 缺口左边界 - k`，k 落在 8~13 之间且逐次挑战略有浮动。因此这里
@@ -39,14 +41,16 @@ PoW、也不强制要求轨迹。2026-12-18 实测：payload 里只有
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
+import platform
 import random
 import string
 import sys
 import uuid
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 try:
     import requests
@@ -80,8 +84,31 @@ MODULUS_HEX = (
     "7A89175CB4DC215764B067B8E4531414D4EFB2D7C3CFE7B1F69355968CD9B2AB"
 )
 
-# SDK 里 `_gct` 写回固定的环境向量；实测服务端不校验其内容，保持原样即可。
+# ---- 以下四个常量取自真机页面（Chrome + 真 challenge 页，2026-12-19）------------
+# `_gct` 的 `gct` / `yodt` 在这个构建里都是**常量**：无头 Chrome、用户的真实 Chrome
+# （plugins/16 核/1920x1080）、两次不同会话，以及 gct 1.0.345/1.0.346 两个版本，取值
+# 完全一致。所以不要随机化，照抄。
+GCT_FINGERPRINT = "-444520933"
+YODT = "t3kfkkkv"
+# `_gct` 写回的环境向量；真机 wd=1（Node 里因为缺 DOM 能力给 0，以真机为准）。
 EM = {"ph": 0, "cp": 0, "ek": "11", "wd": 1, "nt": 0, "si": 0, "sc": 0}
+# `env` = encodeURIComponent(JSON.stringify({roe:{...}}))，即 gee-heavy 守卫向量。
+# 真机抓到的值里只有 `auh` 是 "1"，其余是 "3"。
+# 真实浏览器里 `auh` 是 "3"（无头 Chrome 给 "1"，是探针降级的结果）；取真机的。
+GUARD_ENV = {"roe": {"aup": "3", "sep": "3", "egp": "3", "auh": "3",
+                     "rew": "3", "snh": "3", "res": "3", "cdc": "3"}}
+# `serial` = "<32 hex>!!<32 hex>"（真机 66 字符）。同一个浏览器 profile 下多次
+# challenge 拿到的是同一个值 —— 它是持久化的设备号，不是每会话随机，所以这里按
+# 机器派生一次、进程内复用。
+SERIAL_SEP = "!!"
+
+
+def device_serial() -> str:
+    """按机器派生的稳定设备号（32hex!!32hex），形态与真机一致。"""
+    seed = f"{uuid.getnode():012x}|{platform.node()}|{sys.platform}"
+    first = hashlib.sha256(f"a|{seed}".encode()).hexdigest()[:32]
+    second = hashlib.sha256(f"b|{seed}".encode()).hexdigest()[:32]
+    return f"{first}{SERIAL_SEP}{second}"
 
 # 缺口左边界与服务端比对基准之间的偏移量候选，按命中概率排序。
 OFFSET_CANDIDATES = (10, 9, 11, 8, 12, 13)
@@ -107,69 +134,59 @@ def _jsonp(text: str) -> dict:
 def build_track(answer: int, duration_ms: int, samples: int | None = None) -> list:
     """构造 `trackOffset`：`[[dx, dy, dt], ...]`，与 SDK 的 `$_BCFX` 输出同构。
 
-    SDK 侧（captcha.1.0.15.js）的做法：
-        * 拖动过程中把每个采样点 push 成 `[round(x), round(y), passtime]`，
-          最多保留前 160 个（`slice(0,160)`）；
-        * 抬手时 `trackOffset = vn.prototype.$_BCFX(track)`，该函数只做逐点差分：
-          `[dx, dy, dt]`，并把「没位移但有时间」的间隔并进下一段；
-        * `answer = parseInt(总位移 * zoom, 10)`，所以 `sum(dx)` 必须等于 `answer`。
+    真机样本（2026-12-19，Chrome + 真 challenge 页，38 段）长这样：
+        [[40,25,0], [185,0,67], [-1,0,33], ... , [185,0,31]]
+    即：第一段是"按下点"（dt=0，落在 (40,25) 附近），之后按 ~33ms（30fps）采样，
+    末段回到拖动距离。这里保留"按下点 + 匀速抖动采样"的形态；不复制真机中段那段
+    负向回拖（那是挂件重绘产生的、服务端不校验，见 docs）。
 
-    这里不逐字节复刻采样分布，只保证三条服务端可核对的性质：
-    位移总和 = `answer`、时间总和 = `passtime`、样本单调前进不回退。
+    三条不变量（服务端理论上可核对）：`sum(dx) == answer`、`sum(dt) == passtime`、
+    除首段外每个 `dt > 0`。
     """
     if answer <= 0:
         return []
-    n = samples or max(10, min(60, answer // 2 + 10))
+    # 采样点数由时长反推（真机 30fps：1.26s -> 38 点），再夹到 8~42 点
+    n = samples or max(8, min(42, duration_ms // 33))
     duration_ms = max(duration_ms, 6 * n)
 
-    # 位置：easeOutQuad（先快后慢），末点收到 answer
-    xs = [int(round(answer * (1 - (1 - i / n) ** 2))) for i in range(1, n + 1)]
+    # 首段：按下点，dt=0
+    press_x = max(1, min(answer - 1, random.randint(20, 45))) if answer > 2 else 0
+    press_y = random.randint(10, 30) if answer > 2 else 0
+
+    xs = [press_x]
+    for i in range(1, n):
+        t = i / (n - 1)
+        xs.append(int(round(press_x + (answer - press_x) * (1 - (1 - t) ** 2))))
     xs[-1] = answer
     for i in range(1, n):
         if xs[i] < xs[i - 1]:
             xs[i] = xs[i - 1]
 
-    # 纵向：人手抖动，幅度不超过 1px，整体回到 0
-    ys = [0] * n
-    for i in range(1, n - 1):
-        ys[i] = random.choice((-1, 0, 0, 0, 0, 1))
-    tail = -sum(ys[:-1])
-    ys[-1] = tail if abs(tail) <= 2 else 0
+    ys = [press_y]
+    for _ in range(1, n):
+        ys.append(max(0, min(40, ys[-1] + random.choice((-1, 0, 0, 0, 0, 1)))))
 
-    # 时间：先抖动取间隔，再按比例精确缩放到 duration_ms（末项对齐，不留残差）
-    gaps = [max(6, duration_ms // n + random.randint(-4, 6)) for _ in range(n)]
-    total = sum(gaps)
-    steps = [max(6, int(round(g * duration_ms / total))) for g in gaps]
+    # 时间：~33ms 一档（真机就是 31/33/34），再精确缩放到 duration_ms。
+    # 首段（按下点）dt=0，所以只需要 n-1 个真实间隔。
+    gaps = [max(6, 33 + random.randint(-2, 1)) for _ in range(n - 1)]
+    steps = [max(6, int(round(g * duration_ms / sum(gaps)))) for g in gaps]
     residual = duration_ms - sum(steps)
-    order = sorted(range(n), key=lambda i: -steps[i])
+    order = sorted(range(len(steps)), key=lambda i: -steps[i])
     k = 0
-    while residual and k < 20 * n:
-        idx = order[k % n]
+    while residual and k < 20 * len(steps):
+        idx = order[k % len(steps)]
         delta = 1 if residual > 0 else -1
         if steps[idx] + delta >= 6:
             steps[idx] += delta
             residual -= delta
         k += 1
-    ts, cur = [], 0
-    for gap in steps:
-        cur += gap
-        ts.append(cur)
 
     deltas, px, py, pt = [], 0, 0, 0
-    pending = 0
-    for i in range(n):
-        dx, dy, dt = xs[i] - px, ys[i] - py, ts[i] - pt
-        px, py, pt = xs[i], ys[i], ts[i]
-        if dx == 0 and dy == 0:
-            pending += dt
-            continue
-        deltas.append([dx, dy, dt + pending])
-        pending = 0
-    if pending:
-        if deltas:
-            deltas[-1][2] += pending
-        else:
-            deltas.append([0, 0, pending])
+    deltas.append([xs[0], ys[0], 0])          # 按下点：dt 为 0
+    px, py = xs[0], ys[0]
+    for i in range(1, n):
+        deltas.append([xs[i] - px, ys[i] - py, steps[i - 1]])
+        px, py = xs[i], ys[i]
     return deltas
 
 
@@ -248,23 +265,24 @@ class Gt4OfflineClient:
         return resp.content
 
     def _payload(self, answer: int, track: list | None = None) -> dict:
+        """字段与顺序对齐真机 payload（2026-12-19 从真机页面抓的明文）。
+
+        真机里**没有** `pow_msg`/`pow_sign`（该构建不下发 `pow_detail`，SDK 的
+        stringify 会直接丢掉 undefined 字段），指纹位是 `gct`/`yodt`/`em`。
+        """
         payload = {
-            "serial": os.urandom(8).hex(),
-            "pow_msg": "",
-            "pow_sign": "",
-            "env": "-1",
+            "serial": device_serial(),
+            "env": quote(json.dumps(GUARD_ENV, separators=(",", ":"))),
             "geetest": "captcha",
-            "gct": str(random.randint(-(2 ** 31), 2 ** 31 - 1)),
-            "nghp": "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(8)),
+            "gct": GCT_FINGERPRINT,
+            "yodt": YODT,
             "em": EM,
-            "type": "slide",
-            "answer": int(answer),
-            "passtime": random.randint(700, 1500),
         }
         if track:
-            # 时间总和与 passtime 对齐：服务端会拿两者做一致性判断
-            payload["passtime"] = sum(d[2] for d in track)
             payload["trackOffset"] = track
+        payload["type"] = "slide"
+        payload["answer"] = int(answer)
+        payload["passtime"] = sum(d[2] for d in track) if track else random.randint(700, 1500)
         return payload
 
     def _verify(self, data: dict, answer: int, track: list | None = None) -> dict:
@@ -307,7 +325,8 @@ class Gt4OfflineClient:
                 continue
             for k in self._offset_candidates():
                 answer = left - k
-                track = build_track(answer, random.randint(700, 1500)) if use_track else None
+                # 真机实测 1202 / 1264ms，取同量级；采样点数由时长反推（8~42）
+                track = build_track(answer, random.randint(1000, 1400)) if use_track else None
                 result = self._verify(data, answer, track)
                 if result.get("result") == "success":
                     self._hit_offset = k
